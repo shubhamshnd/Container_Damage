@@ -1,0 +1,1124 @@
+#!/usr/bin/env python3
+"""
+RTSP Camera Grid Viewer
+-----------------------
+A desktop app to configure RTSP cameras and watch them on a grid.
+
+Requirements:
+    pip install PySide6 opencv-python
+
+Run:
+    python rtsp_grid_viewer.py
+
+Features
+  * Add / edit / remove / reorder cameras (drag in the sidebar), enable/disable with a checkbox
+  * Optional username/password fields (injected into the URL, URL-encoded)
+  * TCP or UDP RTSP transport per camera, rotation, connection test
+  * Grid layouts: Auto, 1x1 ... 5x5, with paging when cameras exceed the grid
+  * Double-click a tile for single view, double-click / Esc to return
+  * Auto-reconnect with back-off, per-tile FPS and status
+  * Snapshots (full resolution) of one or all cameras
+  * Only cameras on the current page are streamed (saves CPU / bandwidth)
+  * Config saved to ~/.rtsp_grid_viewer.json
+
+Sources can also be a local video file path or a webcam index (e.g. "0") for testing.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import threading
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote, urlsplit, urlunsplit
+
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")   # must be set before importing cv2
+import cv2  # noqa: E402
+from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QImage, QKeySequence, QPainter, QPen
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QSizePolicy, QSpinBox, QSplitter, QStatusBar, QToolBar, QVBoxLayout, QWidget,
+)
+
+APP_NAME = "RTSP Camera Grid"
+CONFIG_PATH = Path.home() / ".rtsp_grid_viewer.json"
+DEFAULT_SNAPSHOT_DIR = str(Path.home() / "Pictures" / "rtsp_snapshots")
+
+LAYOUTS = {
+    "Auto": None,
+    "1 × 1": (1, 1),
+    "2 × 2": (2, 2),
+    "3 × 3": (3, 3),
+    "4 × 4": (4, 4),
+    "5 × 5": (5, 5),
+    "2 × 3": (2, 3),
+    "3 × 4": (3, 4),
+}
+
+# Common URL templates. Replace <ip> with the camera address.
+URL_PRESETS = {
+    "— Quick fill —": "",
+    "Hikvision (main)": "rtsp://<ip>:554/Streaming/Channels/101",
+    "Hikvision (sub)": "rtsp://<ip>:554/Streaming/Channels/102",
+    "Dahua / Amcrest (main)": "rtsp://<ip>:554/cam/realmonitor?channel=1&subtype=0",
+    "Dahua / Amcrest (sub)": "rtsp://<ip>:554/cam/realmonitor?channel=1&subtype=1",
+    "Reolink (main)": "rtsp://<ip>:554/h264Preview_01_main",
+    "Reolink (sub)": "rtsp://<ip>:554/h264Preview_01_sub",
+    "TP-Link Tapo (stream1)": "rtsp://<ip>:554/stream1",
+    "Axis": "rtsp://<ip>/axis-media/media.amp",
+    "Uniview": "rtsp://<ip>:554/unicast/c1/s0/live",
+    "Generic ONVIF": "rtsp://<ip>:554/onvif1",
+}
+
+
+# --------------------------------------------------------------------------- model
+
+@dataclass
+class Camera:
+    name: str
+    url: str
+    username: str = ""
+    password: str = ""
+    transport: str = "tcp"        # "tcp" | "udp"
+    rotation: int = 0             # 0 / 90 / 180 / 270
+    enabled: bool = True
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+
+    def source(self):
+        """Value to hand to cv2.VideoCapture."""
+        u = self.url.strip()
+        if u.isdigit():                      # webcam index
+            return int(u)
+        return inject_credentials(u, self.username, self.password)
+
+    def display_url(self) -> str:
+        return mask_password(str(self.source()))
+
+
+@dataclass
+class Settings:
+    layout: str = "Auto"
+    max_fps: int = 15
+    keep_aspect: bool = True
+    show_overlay: bool = True
+    snapshot_dir: str = DEFAULT_SNAPSHOT_DIR
+    show_sidebar: bool = True
+
+
+def inject_credentials(url: str, user: str, pwd: str) -> str:
+    if not user:
+        return url
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in ("rtsp", "rtsps", "http", "https") or not parts.netloc:
+        return url
+    if "@" in parts.netloc:                 # URL already carries credentials
+        return url
+    cred = quote(user, safe="")
+    if pwd:
+        cred += ":" + quote(pwd, safe="")
+    return urlunsplit(parts._replace(netloc=f"{cred}@{parts.netloc}"))
+
+
+def mask_password(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+        if parts.password:
+            netloc = parts.netloc.replace(":" + parts.password + "@", ":•••••@")
+            return urlunsplit(parts._replace(netloc=netloc))
+    except ValueError:
+        pass
+    return url
+
+
+def load_config():
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            s_fields = Settings.__dataclass_fields__
+            c_fields = Camera.__dataclass_fields__
+            settings = Settings(**{k: v for k, v in data.get("settings", {}).items() if k in s_fields})
+            cams = [Camera(**{k: v for k, v in c.items() if k in c_fields}) for c in data.get("cameras", [])]
+            return settings, cams
+        except Exception as exc:  # corrupted config: keep a backup and start fresh
+            backup = CONFIG_PATH.with_suffix(".broken.json")
+            CONFIG_PATH.replace(backup)
+            print(f"Config unreadable ({exc}); moved to {backup}", file=sys.stderr)
+    return Settings(), []
+
+
+def save_config(settings: Settings, cams: list[Camera]):
+    data = {"settings": asdict(settings), "cameras": [asdict(c) for c in cams]}
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
+    try:
+        os.chmod(CONFIG_PATH, 0o600)        # passwords are stored in this file
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------- capture
+
+class _TransportGate:
+    """
+    OpenCV's FFmpeg backend reads RTSP options from a process-wide env variable
+    at open time. This gate lets any number of opens with the SAME transport run
+    in parallel, while opens with a different transport wait their turn.
+    """
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._active = None
+        self._count = 0
+
+    def acquire(self, transport: str):
+        with self._cv:
+            while self._count and self._active != transport:
+                self._cv.wait()
+            self._active = transport
+            self._count += 1
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = f"rtsp_transport;{transport}"
+
+    def release(self):
+        with self._cv:
+            self._count -= 1
+            if not self._count:
+                self._active = None
+            self._cv.notify_all()
+
+
+_gate = _TransportGate()
+
+
+def open_capture(source, transport: str = "tcp", timeout_ms: int = 8000):
+    if isinstance(source, int):
+        return cv2.VideoCapture(source)
+    params = []
+    for name in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+        if hasattr(cv2, name):
+            params += [getattr(cv2, name), timeout_ms]
+    _gate.acquire(transport)
+    try:
+        try:
+            cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, params)
+        except Exception:
+            cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+    finally:
+        _gate.release()
+    try:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    except Exception:
+        pass
+    return cap
+
+
+def is_live_source(source) -> bool:
+    if isinstance(source, int):
+        return True
+    return "://" in str(source)
+
+
+ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+
+
+class StreamSignals(QObject):
+    frame = Signal(QImage)
+    state = Signal(str, str)     # state ("connecting" | "live" | "error" | "stopped"), message
+    fps = Signal(float)
+
+
+class StreamWorker:
+    """Reads one camera in a daemon thread and emits downscaled QImages."""
+
+    MAX_READ_FAILS = 25
+
+    def __init__(self, cam: Camera, max_fps: int):
+        self.cam = cam
+        self.max_fps = max(1, max_fps)
+        self.signals = StreamSignals()
+        self.last_frame = None          # full-resolution BGR frame (for snapshots)
+        self._target = (640, 360)
+        self._running = False
+        self._lock = threading.Lock()
+        self._thread = None
+
+    # --- control
+    def start(self):
+        self._running = True
+        self._thread = threading.Thread(target=self._run, name=f"cam-{self.cam.name}", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._running = False
+
+    def set_target_size(self, w: int, h: int):
+        self._target = (max(1, w), max(1, h))
+
+    def snapshot(self):
+        with self._lock:
+            return None if self.last_frame is None else self.last_frame.copy()
+
+    # --- helpers
+    def _emit(self, sig, *args):
+        if not self._running:
+            return
+        try:
+            getattr(self.signals, sig).emit(*args)
+        except RuntimeError:            # receiver already deleted
+            self._running = False
+
+    def _sleep(self, seconds: float):
+        end = time.monotonic() + seconds
+        while self._running and time.monotonic() < end:
+            time.sleep(0.1)
+
+    def _to_qimage(self, frame):
+        tw, th = self._target
+        h, w = frame.shape[:2]
+        scale = min(tw / w, th / h, 1.0)
+        if scale < 0.98:
+            frame = cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w = rgb.shape[:2]
+        return QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+
+    # --- thread body
+    def _run(self):
+        source = self.cam.source()
+        live = is_live_source(source)
+        backoff = 1.0
+        while self._running:
+            self._emit("state", "connecting", "Connecting…")
+            cap = open_capture(source, self.cam.transport)
+            if not self._running:
+                cap.release()
+                break
+            if not cap.isOpened():
+                cap.release()
+                self._emit("state", "error", f"Cannot open stream\nretrying in {int(backoff)}s")
+                self._sleep(backoff)
+                backoff = min(backoff * 2, 30)
+                continue
+
+            backoff = 1.0
+            self._emit("state", "live", "")
+            file_fps = cap.get(cv2.CAP_PROP_FPS) if not live else 0
+            frame_period = 1.0 / file_fps if file_fps and file_fps > 0 else 1 / 25
+            fails, frames, last_emit = 0, 0, 0.0
+            t0 = time.monotonic()
+
+            while self._running:
+                loop_start = time.monotonic()
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    if not live:                       # local file: loop it
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        ok, frame = cap.read()
+                    if not ok or frame is None:
+                        fails += 1
+                        if fails >= self.MAX_READ_FAILS:
+                            break
+                        time.sleep(0.04)
+                        continue
+                fails = 0
+                if self.cam.rotation in ROTATIONS:
+                    frame = cv2.rotate(frame, ROTATIONS[self.cam.rotation])
+                with self._lock:
+                    self.last_frame = frame
+
+                frames += 1
+                now = time.monotonic()
+                if now - t0 >= 1.0:
+                    self._emit("fps", frames / (now - t0))
+                    frames, t0 = 0, now
+
+                if now - last_emit >= 1.0 / self.max_fps:
+                    last_emit = now
+                    self._emit("frame", self._to_qimage(frame))
+
+                if not live:                           # play files in real time
+                    delay = frame_period - (time.monotonic() - loop_start)
+                    if delay > 0:
+                        time.sleep(delay)
+
+            cap.release()
+            if self._running:
+                self._emit("fps", 0.0)
+                self._emit("state", "error", "Stream lost\nreconnecting…")
+                self._sleep(backoff)
+                backoff = min(backoff * 2, 30)
+
+
+# --------------------------------------------------------------------------- tile widget
+
+STATE_COLORS = {
+    "connecting": QColor(240, 180, 40),
+    "live": QColor(60, 200, 90),
+    "error": QColor(230, 70, 60),
+    "stopped": QColor(130, 130, 130),
+}
+
+
+class VideoTile(QWidget):
+    doubleClicked = Signal(str)
+    selected = Signal(str)
+    contextRequested = Signal(str, QPoint)
+
+    def __init__(self, cam: Camera, parent=None):
+        super().__init__(parent)
+        self.cam = cam
+        self.worker: StreamWorker | None = None
+        self._image: QImage | None = None
+        self._state, self._message, self._fps = "stopped", "Idle", 0.0
+        self.keep_aspect = True
+        self.show_overlay = True
+        self.is_selected = False
+        self.setMinimumSize(160, 90)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+
+    def attach(self, worker: StreamWorker):
+        self.worker = worker
+        worker.signals.frame.connect(self.on_frame)
+        worker.signals.state.connect(self.on_state)
+        worker.signals.fps.connect(self.on_fps)
+        worker.set_target_size(self.width(), self.height())
+
+    def detach(self):
+        if self.worker:
+            for sig, slot in ((self.worker.signals.frame, self.on_frame),
+                              (self.worker.signals.state, self.on_state),
+                              (self.worker.signals.fps, self.on_fps)):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            self.worker.stop()
+        self.worker = None
+        self._state, self._message, self._fps = "stopped", "Idle", 0.0
+
+    # slots
+    def on_frame(self, img: QImage):
+        self._image = img
+        self.update()
+
+    def on_state(self, state: str, msg: str):
+        self._state, self._message = state, msg
+        if state != "live":
+            self._fps = 0.0
+        self.update()
+
+    def on_fps(self, fps: float):
+        self._fps = fps
+
+    # Qt events
+    def resizeEvent(self, e):
+        if self.worker:
+            self.worker.set_target_size(self.width(), self.height())
+        super().resizeEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.selected.emit(self.cam.id)
+        super().mousePressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.doubleClicked.emit(self.cam.id)
+
+    def contextMenuEvent(self, e):
+        self.selected.emit(self.cam.id)
+        self.contextRequested.emit(self.cam.id, e.globalPos())
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        r = self.rect()
+        p.fillRect(r, QColor(14, 15, 18))
+
+        if self._image is not None and not self._image.isNull():
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            if self.keep_aspect:
+                sz = self._image.size().scaled(r.size(), Qt.AspectRatioMode.KeepAspectRatio)
+                target = QRect(QPoint(r.x() + (r.width() - sz.width()) // 2,
+                                      r.y() + (r.height() - sz.height()) // 2), sz)
+            else:
+                target = r
+            p.drawImage(target, self._image)
+            if self._state != "live":
+                p.fillRect(r, QColor(0, 0, 0, 150))       # dim stale frame
+
+        # centre message
+        if self._state != "live" or self._image is None:
+            p.setPen(QColor(220, 220, 220))
+            f = QFont(self.font())
+            f.setPointSize(max(9, min(14, self.height() // 22)))
+            p.setFont(f)
+            msg = self._message or ("Waiting for video…" if self._state == "live" else "")
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, msg)
+
+        # top overlay bar
+        if self.show_overlay:
+            bar_h = 24
+            p.fillRect(QRect(0, 0, r.width(), bar_h), QColor(0, 0, 0, 150))
+            f = QFont(self.font())
+            f.setPointSize(9)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QColor(240, 240, 240))
+            p.drawText(QRect(10, 0, r.width() - 110, bar_h),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.cam.name)
+            f.setBold(False)
+            p.setFont(f)
+            right = f"{self._fps:4.1f} fps" if self._state == "live" else self._state
+            p.drawText(QRect(r.width() - 100, 0, 78, bar_h),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, right)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setBrush(STATE_COLORS.get(self._state, QColor(130, 130, 130)))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(QPoint(r.width() - 12, bar_h // 2), 5, 5)
+
+        # selection border
+        if self.is_selected:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(70, 150, 255), 2))
+            p.drawRect(r.adjusted(1, 1, -1, -1))
+        p.end()
+
+
+# --------------------------------------------------------------------------- dialogs
+
+class _TestSignals(QObject):
+    done = Signal(bool, str)
+
+
+class CameraDialog(QDialog):
+    def __init__(self, parent=None, cam: Camera | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit camera" if cam else "Add camera")
+        self.setMinimumWidth(520)
+        self._cam_id = cam.id if cam else None
+
+        self.name = QLineEdit(cam.name if cam else "")
+        self.name.setPlaceholderText("e.g. Front door")
+        self.preset = QComboBox()
+        self.preset.addItems(URL_PRESETS.keys())
+        self.preset.currentTextChanged.connect(self._apply_preset)
+        self.url = QLineEdit(cam.url if cam else "")
+        self.url.setPlaceholderText("rtsp://192.168.1.64:554/Streaming/Channels/101")
+        self.user = QLineEdit(cam.username if cam else "")
+        self.user.setPlaceholderText("optional")
+        self.pwd = QLineEdit(cam.password if cam else "")
+        self.pwd.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pwd.setPlaceholderText("optional")
+        show_pwd = QCheckBox("Show")
+        show_pwd.toggled.connect(lambda on: self.pwd.setEchoMode(
+            QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password))
+        pwd_row = QHBoxLayout()
+        pwd_row.addWidget(self.pwd)
+        pwd_row.addWidget(show_pwd)
+
+        self.transport = QComboBox()
+        self.transport.addItems(["tcp", "udp"])
+        self.transport.setCurrentText(cam.transport if cam else "tcp")
+        self.rotation = QComboBox()
+        self.rotation.addItems(["0", "90", "180", "270"])
+        self.rotation.setCurrentText(str(cam.rotation if cam else 0))
+        self.enabled = QCheckBox("Show in grid")
+        self.enabled.setChecked(cam.enabled if cam else True)
+
+        self.test_btn = QPushButton("Test connection")
+        self.test_btn.clicked.connect(self._test)
+        self.test_result = QLabel("")
+        self.test_result.setWordWrap(True)
+
+        form = QFormLayout()
+        form.addRow("Name", self.name)
+        form.addRow("Template", self.preset)
+        form.addRow("Stream URL", self.url)
+        form.addRow("Username", self.user)
+        form.addRow("Password", pwd_row)
+        form.addRow("Transport", self.transport)
+        form.addRow("Rotation (°)", self.rotation)
+        form.addRow("", self.enabled)
+        test_row = QHBoxLayout()
+        test_row.addWidget(self.test_btn)
+        test_row.addWidget(self.test_result, 1)
+        form.addRow("", test_row)
+
+        hint = QLabel("Tip: a webcam index like <b>0</b> or a local video file path also works.")
+        hint.setStyleSheet("color: gray;")
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(hint)
+        lay.addWidget(buttons)
+
+        self._test_signals = _TestSignals()
+        self._test_signals.done.connect(self._test_done)
+
+    def _apply_preset(self, key):
+        tpl = URL_PRESETS.get(key, "")
+        if not tpl:
+            return
+        host = urlsplit(self.url.text()).hostname if "://" in self.url.text() else None
+        self.url.setText(tpl.replace("<ip>", host or "<ip>"))
+        if "<ip>" in self.url.text():
+            start = self.url.text().index("<ip>")
+            self.url.setFocus()
+            self.url.setSelection(start, 4)
+
+    def camera(self) -> Camera:
+        cam = Camera(
+            name=self.name.text().strip() or "Camera",
+            url=self.url.text().strip(),
+            username=self.user.text().strip(),
+            password=self.pwd.text(),
+            transport=self.transport.currentText(),
+            rotation=int(self.rotation.currentText()),
+            enabled=self.enabled.isChecked(),
+        )
+        if self._cam_id:
+            cam.id = self._cam_id
+        return cam
+
+    def _accept(self):
+        if not self.url.text().strip() or "<ip>" in self.url.text():
+            QMessageBox.warning(self, APP_NAME, "Please enter a valid stream URL.")
+            return
+        self.accept()
+
+    def _test(self):
+        cam = self.camera()
+        if not cam.url:
+            self.test_result.setText("Enter a URL first.")
+            return
+        self.test_btn.setEnabled(False)
+        self.test_result.setStyleSheet("")
+        self.test_result.setText("Testing…")
+        sig = self._test_signals
+
+        def run():
+            t = time.monotonic()
+            cap = open_capture(cam.source(), cam.transport)
+            ok, frame = (cap.read() if cap.isOpened() else (False, None))
+            fps = cap.get(cv2.CAP_PROP_FPS) if cap.isOpened() else 0
+            cap.release()
+            dt = time.monotonic() - t
+            try:
+                if ok and frame is not None:
+                    h, w = frame.shape[:2]
+                    extra = f", {fps:.0f} fps" if 0 < fps < 200 else ""
+                    sig.done.emit(True, f"OK — {w}×{h}{extra} (in {dt:.1f}s)")
+                else:
+                    sig.done.emit(False, "Failed — could not read a frame. Check URL, credentials, "
+                                         "network and try the other transport.")
+            except RuntimeError:
+                pass  # dialog closed
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _test_done(self, ok, msg):
+        self.test_btn.setEnabled(True)
+        self.test_result.setStyleSheet("color: #3c3;" if ok else "color: #e55;")
+        self.test_result.setText(msg)
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, settings: Settings, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.max_fps = QSpinBox()
+        self.max_fps.setRange(1, 60)
+        self.max_fps.setValue(settings.max_fps)
+        self.max_fps.setSuffix(" fps")
+        self.keep_aspect = QCheckBox("Keep aspect ratio")
+        self.keep_aspect.setChecked(settings.keep_aspect)
+        self.overlay = QCheckBox("Show name / status overlay")
+        self.overlay.setChecked(settings.show_overlay)
+        self.snap_dir = QLineEdit(settings.snapshot_dir)
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self._browse)
+        row = QHBoxLayout()
+        row.addWidget(self.snap_dir)
+        row.addWidget(browse)
+
+        form = QFormLayout()
+        form.addRow("Display rate cap", self.max_fps)
+        form.addRow("", self.keep_aspect)
+        form.addRow("", self.overlay)
+        form.addRow("Snapshot folder", row)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(buttons)
+
+    def _browse(self):
+        d = QFileDialog.getExistingDirectory(self, "Snapshot folder", self.snap_dir.text())
+        if d:
+            self.snap_dir.setText(d)
+
+    def apply_to(self, s: Settings):
+        s.max_fps = self.max_fps.value()
+        s.keep_aspect = self.keep_aspect.isChecked()
+        s.show_overlay = self.overlay.isChecked()
+        s.snapshot_dir = self.snap_dir.text().strip() or DEFAULT_SNAPSHOT_DIR
+
+
+# --------------------------------------------------------------------------- main window
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1400, 860)
+        self.settings, self.cameras = load_config()
+        self.tiles: dict[str, VideoTile] = {}
+        self.workers: dict[str, StreamWorker] = {}
+        self.page = 0
+        self.solo_id: str | None = None
+        self.selected_id: str | None = None
+        self._fillers: list[QWidget] = []
+
+        self._build_ui()
+        self._populate_list()
+        self.refresh_grid()
+
+        self._status_timer = QTimer(self)
+        self._status_timer.timeout.connect(self._update_status)
+        self._status_timer.start(1000)
+
+    # ---------------- UI construction
+    def _build_ui(self):
+        tb = QToolBar("Main")
+        tb.setMovable(False)
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.addToolBar(tb)
+
+        def act(text, slot, shortcut=None, tip=None):
+            a = QAction(text, self)
+            a.triggered.connect(slot)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+            if tip:
+                a.setToolTip(tip)
+            self.addAction(a)
+            return a
+
+        tb.addAction(act("＋ Add camera", self.add_camera, "Ctrl+N"))
+        tb.addSeparator()
+        tb.addWidget(QLabel(" Layout "))
+        self.layout_combo = QComboBox()
+        self.layout_combo.addItems(LAYOUTS.keys())
+        self.layout_combo.setCurrentText(self.settings.layout if self.settings.layout in LAYOUTS else "Auto")
+        self.layout_combo.currentTextChanged.connect(self._layout_changed)
+        tb.addWidget(self.layout_combo)
+        self.prev_act = act("◀", lambda: self._change_page(-1), "PgUp", "Previous page")
+        self.next_act = act("▶", lambda: self._change_page(1), "PgDown", "Next page")
+        tb.addAction(self.prev_act)
+        self.page_label = QLabel(" 1/1 ")
+        tb.addWidget(self.page_label)
+        tb.addAction(self.next_act)
+        tb.addSeparator()
+        tb.addAction(act("Snapshot", self.snapshot_selected, "Ctrl+S", "Snapshot of selected camera"))
+        tb.addAction(act("Snapshot all", self.snapshot_all, "Ctrl+Shift+S"))
+        tb.addAction(act("Reconnect all", self.reconnect_all, "Ctrl+R"))
+        tb.addSeparator()
+        tb.addAction(act("Sidebar", self.toggle_sidebar, "Ctrl+B"))
+        tb.addAction(act("Fullscreen", self.toggle_fullscreen, "F11"))
+        tb.addAction(act("Settings", self.open_settings, "Ctrl+,"))
+        act("Exit view", self._escape, "Esc")
+
+        # sidebar
+        self.sidebar = QWidget()
+        sl = QVBoxLayout(self.sidebar)
+        sl.setContentsMargins(6, 6, 6, 6)
+        title = QLabel("<b>Cameras</b>")
+        self.cam_list = QListWidget()
+        self.cam_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.cam_list.itemChanged.connect(self._list_item_changed)
+        self.cam_list.itemDoubleClicked.connect(lambda it: self.edit_camera(it.data(Qt.ItemDataRole.UserRole)))
+        self.cam_list.model().rowsMoved.connect(self._list_reordered)
+        self.cam_list.currentItemChanged.connect(
+            lambda cur, _: cur and self._select(cur.data(Qt.ItemDataRole.UserRole)))
+        btns = QHBoxLayout()
+        for text, slot in (("Add", self.add_camera), ("Edit", lambda: self.edit_camera(self.selected_id)),
+                           ("Remove", lambda: self.remove_camera(self.selected_id))):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            btns.addWidget(b)
+        hint = QLabel("Drag to reorder · tick to show")
+        hint.setStyleSheet("color: gray; font-size: 11px;")
+        sl.addWidget(title)
+        sl.addWidget(self.cam_list, 1)
+        sl.addLayout(btns)
+        sl.addWidget(hint)
+        self.sidebar.setMinimumWidth(200)
+
+        # grid
+        self.grid_host = QFrame()
+        self.grid_host.setStyleSheet("background:#0b0c0e;")
+        self.grid = QGridLayout(self.grid_host)
+        self.grid.setContentsMargins(2, 2, 2, 2)
+        self.grid.setSpacing(2)
+        self.empty_label = QLabel("No cameras yet.\nClick “＋ Add camera” to get started.")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setStyleSheet("color:#aaa; font-size:16px;")
+
+        self.splitter = QSplitter()
+        self.splitter.addWidget(self.sidebar)
+        self.splitter.addWidget(self.grid_host)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([240, 1160])
+        self.setCentralWidget(self.splitter)
+        self.sidebar.setVisible(self.settings.show_sidebar)
+
+        self.setStatusBar(QStatusBar())
+        self.stats_label = QLabel()
+        self.statusBar().addPermanentWidget(self.stats_label)
+        self.statusBar().showMessage("Double-click a tile for single view · right-click for options", 8000)
+
+    # ---------------- sidebar list
+    def _populate_list(self):
+        self.cam_list.blockSignals(True)
+        self.cam_list.clear()
+        for cam in self.cameras:
+            it = QListWidgetItem(cam.name)
+            it.setData(Qt.ItemDataRole.UserRole, cam.id)
+            it.setToolTip(cam.display_url())
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsDragEnabled)
+            it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsDropEnabled)
+            it.setCheckState(Qt.CheckState.Checked if cam.enabled else Qt.CheckState.Unchecked)
+            self.cam_list.addItem(it)
+            if cam.id == self.selected_id:
+                self.cam_list.setCurrentItem(it)
+        self.cam_list.blockSignals(False)
+
+    def _list_item_changed(self, item):
+        cam = self._cam(item.data(Qt.ItemDataRole.UserRole))
+        if cam:
+            cam.enabled = item.checkState() == Qt.CheckState.Checked
+            self._save()
+            self.refresh_grid()
+
+    def _list_reordered(self, *_):
+        order = [self.cam_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.cam_list.count())]
+        by_id = {c.id: c for c in self.cameras}
+        self.cameras = [by_id[i] for i in order if i in by_id]
+        self._save()
+        self.refresh_grid()
+
+    # ---------------- grid
+    def _visible_cameras(self):
+        enabled = [c for c in self.cameras if c.enabled]
+        if self.solo_id:
+            cam = self._cam(self.solo_id)
+            if cam and cam.enabled:
+                return [cam], 1, 1, 1
+            self.solo_id = None
+        n = len(enabled)
+        dims = LAYOUTS.get(self.layout_combo.currentText())
+        if dims is None:                                   # auto
+            cols = max(1, math.ceil(math.sqrt(n)))
+            rows = max(1, math.ceil(n / cols)) if n else 1
+            return enabled, rows, cols, 1
+        rows, cols = dims
+        per_page = rows * cols
+        pages = max(1, math.ceil(n / per_page))
+        self.page = min(self.page, pages - 1)
+        start = self.page * per_page
+        return enabled[start:start + per_page], rows, cols, pages
+
+    def refresh_grid(self):
+        visible, rows, cols, pages = self._visible_cameras()
+        visible_ids = {c.id for c in visible}
+
+        # stop streams that are no longer visible
+        for cid in list(self.tiles):
+            if cid not in visible_ids:
+                tile = self.tiles.pop(cid)
+                tile.detach()
+                self.workers.pop(cid, None)
+                tile.setParent(None)
+                tile.deleteLater()
+
+        # clear layout (fillers are throw-away, tiles are reused)
+        while self.grid.count():
+            self.grid.takeAt(0)
+        for f in self._fillers:
+            f.setParent(None)
+            f.deleteLater()
+        self._fillers.clear()
+        for r in range(10):
+            self.grid.setRowStretch(r, 0)
+            self.grid.setColumnStretch(r, 0)
+        self.empty_label.setParent(None)
+
+        if not visible:
+            msg = ("No cameras yet.\nClick “＋ Add camera” to get started." if not self.cameras
+                   else "All cameras are hidden.\nTick them in the sidebar to show them.")
+            self.empty_label.setText(msg)
+            self.grid.addWidget(self.empty_label, 0, 0)
+        else:
+            for i, cam in enumerate(visible):
+                tile = self.tiles.get(cam.id)
+                if tile is None:
+                    tile = VideoTile(cam)
+                    tile.doubleClicked.connect(self._toggle_solo)
+                    tile.selected.connect(self._select)
+                    tile.contextRequested.connect(self._tile_menu)
+                    self.tiles[cam.id] = tile
+                tile.cam = cam
+                tile.keep_aspect = self.settings.keep_aspect
+                tile.show_overlay = self.settings.show_overlay
+                tile.is_selected = cam.id == self.selected_id
+                self.grid.addWidget(tile, i // cols, i % cols)
+                tile.show()
+                if cam.id not in self.workers:
+                    w = StreamWorker(cam, self.settings.max_fps)
+                    tile.attach(w)
+                    self.workers[cam.id] = w
+                    w.start()
+            for r in range(rows):
+                self.grid.setRowStretch(r, 1)
+            for c in range(cols):
+                self.grid.setColumnStretch(c, 1)
+            # keep empty cells from collapsing
+            for i in range(len(visible), rows * cols):
+                filler = QWidget()
+                filler.setStyleSheet("background:#111215;")
+                self._fillers.append(filler)
+                self.grid.addWidget(filler, i // cols, i % cols)
+
+        self.page_label.setText(" single view " if self.solo_id else f" {self.page + 1}/{pages} ")
+        multi = pages > 1 and not self.solo_id
+        self.prev_act.setEnabled(multi)
+        self.next_act.setEnabled(multi)
+        self._update_status()
+
+    def _restart_stream(self, cid):
+        tile = self.tiles.get(cid)
+        if tile:
+            tile.detach()
+            self.workers.pop(cid, None)
+            tile.setParent(None)
+            tile.deleteLater()
+            del self.tiles[cid]
+        self.refresh_grid()
+
+    # ---------------- actions
+    def _cam(self, cid):
+        return next((c for c in self.cameras if c.id == cid), None)
+
+    def _select(self, cid):
+        self.selected_id = cid
+        for tid, t in self.tiles.items():
+            sel = tid == cid
+            if t.is_selected != sel:
+                t.is_selected = sel
+                t.update()
+        for i in range(self.cam_list.count()):
+            it = self.cam_list.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == cid and self.cam_list.currentItem() is not it:
+                self.cam_list.blockSignals(True)
+                self.cam_list.setCurrentItem(it)
+                self.cam_list.blockSignals(False)
+
+    def add_camera(self):
+        dlg = CameraDialog(self)
+        if dlg.exec():
+            cam = dlg.camera()
+            self.cameras.append(cam)
+            self.selected_id = cam.id
+            self._save()
+            self._populate_list()
+            self.refresh_grid()
+
+    def edit_camera(self, cid):
+        cam = self._cam(cid)
+        if not cam:
+            QMessageBox.information(self, APP_NAME, "Select a camera first.")
+            return
+        dlg = CameraDialog(self, cam)
+        if dlg.exec():
+            new = dlg.camera()
+            idx = self.cameras.index(cam)
+            self.cameras[idx] = new
+            self._save()
+            self._populate_list()
+            self._restart_stream(cid)
+
+    def remove_camera(self, cid):
+        cam = self._cam(cid)
+        if not cam:
+            QMessageBox.information(self, APP_NAME, "Select a camera first.")
+            return
+        if QMessageBox.question(self, APP_NAME, f"Remove “{cam.name}”?") != QMessageBox.StandardButton.Yes:
+            return
+        self.cameras.remove(cam)
+        if self.solo_id == cid:
+            self.solo_id = None
+        self.selected_id = None
+        self._save()
+        self._populate_list()
+        self.refresh_grid()
+
+    def _toggle_solo(self, cid):
+        self.solo_id = None if self.solo_id else cid
+        self.refresh_grid()
+
+    def _escape(self):
+        if self.solo_id:
+            self.solo_id = None
+            self.refresh_grid()
+        elif self.isFullScreen():
+            self.toggle_fullscreen()
+
+    def _layout_changed(self, text):
+        self.settings.layout = text
+        self.page = 0
+        self.solo_id = None
+        self._save()
+        self.refresh_grid()
+
+    def _change_page(self, delta):
+        _, _, _, pages = self._visible_cameras()
+        self.page = (self.page + delta) % pages
+        self.refresh_grid()
+
+    def _tile_menu(self, cid, pos):
+        m = QMenu(self)
+        m.addAction("Single view" if not self.solo_id else "Back to grid", lambda: self._toggle_solo(cid))
+        m.addAction("Snapshot", lambda: self._snapshot(cid, notify=True))
+        m.addAction("Reconnect", lambda: self._restart_stream(cid))
+        m.addSeparator()
+        m.addAction("Edit…", lambda: self.edit_camera(cid))
+        m.addAction("Hide from grid", lambda: self._hide(cid))
+        m.addAction("Remove…", lambda: self.remove_camera(cid))
+        m.exec(pos)
+
+    def _hide(self, cid):
+        cam = self._cam(cid)
+        if cam:
+            cam.enabled = False
+            if self.solo_id == cid:
+                self.solo_id = None
+            self._save()
+            self._populate_list()
+            self.refresh_grid()
+
+    def _snapshot(self, cid, notify=False):
+        w = self.workers.get(cid)
+        cam = self._cam(cid)
+        frame = w.snapshot() if w else None
+        if frame is None or cam is None:
+            if notify:
+                self.statusBar().showMessage("No frame available yet for that camera.", 4000)
+            return None
+        folder = Path(self.settings.snapshot_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        safe = "".join(ch if ch.isalnum() or ch in "-_ " else "_" for ch in cam.name).strip() or "camera"
+        path = folder / f"{safe}_{datetime.now():%Y%m%d_%H%M%S}.jpg"
+        cv2.imwrite(str(path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if notify:
+            self.statusBar().showMessage(f"Saved {path}", 6000)
+        return path
+
+    def snapshot_selected(self):
+        cid = self.selected_id or self.solo_id
+        if not cid or cid not in self.workers:
+            self.statusBar().showMessage("Click a tile to select a camera first.", 4000)
+            return
+        self._snapshot(cid, notify=True)
+
+    def snapshot_all(self):
+        saved = [p for p in (self._snapshot(cid) for cid in list(self.workers)) if p]
+        self.statusBar().showMessage(
+            f"Saved {len(saved)} snapshot(s) to {self.settings.snapshot_dir}" if saved
+            else "No frames available yet.", 6000)
+
+    def reconnect_all(self):
+        for cid in list(self.tiles):
+            t = self.tiles.pop(cid)
+            t.detach()
+            t.setParent(None)
+            t.deleteLater()
+        self.workers.clear()
+        self.refresh_grid()
+
+    def toggle_sidebar(self):
+        self.settings.show_sidebar = not self.sidebar.isVisible()
+        self.sidebar.setVisible(self.settings.show_sidebar)
+        self._save()
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+            for tb in self.findChildren(QToolBar):
+                tb.setVisible(True)
+            self.statusBar().setVisible(True)
+            self.sidebar.setVisible(self.settings.show_sidebar)
+        else:
+            for tb in self.findChildren(QToolBar):
+                tb.setVisible(False)
+            self.statusBar().setVisible(False)
+            self.sidebar.setVisible(False)
+            self.showFullScreen()
+
+    def open_settings(self):
+        dlg = SettingsDialog(self.settings, self)
+        if dlg.exec():
+            old_fps = self.settings.max_fps
+            dlg.apply_to(self.settings)
+            self._save()
+            if self.settings.max_fps != old_fps:
+                for w in self.workers.values():
+                    w.max_fps = self.settings.max_fps
+            for t in self.tiles.values():
+                t.keep_aspect = self.settings.keep_aspect
+                t.show_overlay = self.settings.show_overlay
+                t.update()
+
+    def _update_status(self):
+        live = sum(1 for t in self.tiles.values() if t._state == "live")
+        shown = sum(1 for c in self.cameras if c.enabled)
+        self.stats_label.setText(
+            f"{len(self.cameras)} cameras · {shown} enabled · {len(self.tiles)} streaming · {live} live  ")
+
+    def _save(self):
+        try:
+            save_config(self.settings, self.cameras)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not save config: {exc}", 6000)
+
+    def closeEvent(self, e):
+        self._save()
+        for t in self.tiles.values():
+            t.detach()          # threads are daemons; they exit with the process
+        super().closeEvent(e)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setStyle("Fusion")
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
