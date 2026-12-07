@@ -218,6 +218,8 @@ def open_capture(source, transport: str = "tcp", timeout_ms: int = 8000):
     for name in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
         if hasattr(cv2, name):
             params += [getattr(cv2, name), timeout_ms]
+    if hasattr(cv2, "CAP_PROP_HW_ACCELERATION"):    # GPU decode; OpenCV falls back to CPU if unavailable
+        params += [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY]
     _gate.acquire(transport)
     try:
         try:
@@ -330,22 +332,19 @@ class StreamWorker:
 
             while self._running:
                 loop_start = time.monotonic()
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    if not live:                       # local file: loop it
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                        ok, frame = cap.read()
-                    if not ok or frame is None:
-                        fails += 1
-                        if fails >= self.MAX_READ_FAILS:
-                            break
-                        time.sleep(0.04)
-                        continue
+                # grab() decodes (needed to keep the stream in sync); retrieve() does the costly
+                # YUV->BGR conversion, so only do it for frames we actually display.
+                ok = cap.grab()
+                if not ok and not live:                # local file: loop it
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ok = cap.grab()
+                if not ok:
+                    fails += 1
+                    if fails >= self.MAX_READ_FAILS:
+                        break
+                    time.sleep(0.04)
+                    continue
                 fails = 0
-                if self.cam.rotation in ROTATIONS:
-                    frame = cv2.rotate(frame, ROTATIONS[self.cam.rotation])
-                with self._lock:
-                    self.last_frame = frame
 
                 frames += 1
                 now = time.monotonic()
@@ -354,8 +353,14 @@ class StreamWorker:
                     frames, t0 = 0, now
 
                 if now - last_emit >= 1.0 / self.max_fps:
-                    last_emit = now
-                    self._emit("frame", self._to_qimage(frame))
+                    ok, frame = cap.retrieve()
+                    if ok and frame is not None:
+                        last_emit = now
+                        if self.cam.rotation in ROTATIONS:
+                            frame = cv2.rotate(frame, ROTATIONS[self.cam.rotation])
+                        with self._lock:
+                            self.last_frame = frame    # snapshots: at most 1/max_fps old
+                        self._emit("frame", self._to_qimage(frame))
 
                 if not live:                           # play files in real time
                     delay = frame_period - (time.monotonic() - loop_start)
