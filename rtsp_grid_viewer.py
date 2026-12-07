@@ -26,13 +26,18 @@ Sources can also be a local video file path or a webcam index (e.g. "0") for tes
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
+import socket
 import math
 import os
 import sys
 import threading
 import time
+import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -43,7 +48,8 @@ import cv2  # noqa: E402
 from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QAbstractItemView, QApplication, QCheckBox, QGroupBox, QHeaderView, QPlainTextEdit,
+    QProgressBar, QTableWidget, QTableWidgetItem, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton,
     QSizePolicy, QSpinBox, QSplitter, QStatusBar, QToolBar, QVBoxLayout, QWidget,
@@ -69,11 +75,17 @@ URL_PRESETS = {
     "— Quick fill —": "",
     "Hikvision (main)": "rtsp://<ip>:554/Streaming/Channels/101",
     "Hikvision (sub)": "rtsp://<ip>:554/Streaming/Channels/102",
+    "Prama (main)": "rtsp://<ip>:554/Streaming/Channels/101",
+    "Prama (sub)": "rtsp://<ip>:554/Streaming/Channels/102",
     "Dahua / Amcrest (main)": "rtsp://<ip>:554/cam/realmonitor?channel=1&subtype=0",
     "Dahua / Amcrest (sub)": "rtsp://<ip>:554/cam/realmonitor?channel=1&subtype=1",
     "Reolink (main)": "rtsp://<ip>:554/h264Preview_01_main",
     "Reolink (sub)": "rtsp://<ip>:554/h264Preview_01_sub",
     "TP-Link Tapo (stream1)": "rtsp://<ip>:554/stream1",
+    "GeoVision (main, 8554)": "rtsp://<ip>:8554/CH001.sdp",
+    "GeoVision (sub, 8554)": "rtsp://<ip>:8554/CH002.sdp",
+    "GeoVision (main, 554)": "rtsp://<ip>:554/CH001.sdp",
+    "GeoVision (newer, profile1)": "rtsp://<ip>:554/profile1",
     "Axis": "rtsp://<ip>/axis-media/media.amp",
     "Uniview": "rtsp://<ip>:554/unicast/c1/s0/live",
     "Generic ONVIF": "rtsp://<ip>:554/onvif1",
@@ -678,6 +690,341 @@ class SettingsDialog(QDialog):
         s.snapshot_dir = self.snap_dir.text().strip() or DEFAULT_SNAPSHOT_DIR
 
 
+# --------------------------------------------------------------------------- brand auto-detect
+
+BRANDS = ("Hikvision", "GeoVision")
+
+# Make names as people write them -> the URL family they use.
+# Prama (India) and HiWatch are Hikvision OEM brands and use Hikvision's URLs.
+BRAND_ALIASES = {
+    "hikvision": "Hikvision", "hik": "Hikvision", "hikvison": "Hikvision",
+    "prama": "Hikvision", "prama-hikvision": "Hikvision", "hiwatch": "Hikvision",
+    "geovision": "GeoVision", "geo": "GeoVision", "gv": "GeoVision", "geovison": "GeoVision",
+}
+
+
+def _port_open(host: str, port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _http_brand_hint(host: str, timeout: float = 2.0) -> str | None:
+    """Look at the camera's web page / Server header for a brand hint."""
+    try:
+        req = urllib.request.Request(f"http://{host}/", headers={"User-Agent": "Mozilla/5.0"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as r:
+            text = (str(r.headers) + r.read(4096).decode("latin-1", "ignore")).lower()
+    except urllib.error.HTTPError as e:
+        text = (str(e.headers) or "").lower()
+    except Exception:
+        return None
+    if any(k in text for k in ("hikvision", "app-webs", "dnvrs-webs", "doc/page/login", "isapi")):
+        return "Hikvision"
+    if any(k in text for k in ("geovision", "geohttpserver", "gv-")):
+        return "GeoVision"
+    return None
+
+
+def brand_candidates(brand: str, host: str, sub: bool):
+    """Ordered (port, path) guesses for a brand. Sub-stream first if requested, main as fallback."""
+    if brand == "Hikvision":
+        paths = [(554, "/Streaming/Channels/102"), (554, "/Streaming/Channels/101")]
+        return paths if sub else paths[::-1]
+    main = [(8554, "/CH001.sdp"), (554, "/CH001.sdp"), (554, "/profile1"), (554, "/media/video1")]
+    subs = [(8554, "/CH002.sdp"), (554, "/CH002.sdp"), (554, "/profile2"), (554, "/media/video2")]
+    return subs + main if sub else main
+
+
+def detect_camera(host, creds, brand_choice="Auto-detect", sub=False, cancelled=lambda: False,
+                  progress=lambda msg: None, timeout_ms=5000):
+    """
+    Try likely RTSP URLs for `host`. `creds` maps brand -> (user, password).
+    Returns dict(brand, url, width, height, ok, note).
+    """
+    open_ports = {p for p in (554, 8554) if _port_open(host, p)}
+    if not open_ports:
+        return dict(ok=False, brand=None, url=None, note="RTSP ports 554/8554 closed or host unreachable")
+
+    if brand_choice in BRANDS:
+        order = [brand_choice]
+    else:
+        hint = _http_brand_hint(host)
+        if hint:
+            order = [hint] + [b for b in BRANDS if b != hint]
+        elif open_ports == {8554}:
+            order = ["GeoVision", "Hikvision"]
+        else:
+            order = ["Hikvision", "GeoVision"]
+
+    best_guess = None
+    for brand in order:
+        user, pwd = creds.get(brand, ("", ""))
+        for port, path in brand_candidates(brand, host, sub):
+            if cancelled():
+                return dict(ok=False, brand=None, url=None, note="Cancelled")
+            if port not in open_ports:
+                continue
+            url = f"rtsp://{host}:{port}{path}"
+            best_guess = best_guess or (brand, url)
+            progress(f"Trying {brand} {port}{path}")
+            cap = open_capture(inject_credentials(url, user, pwd), "tcp", timeout_ms)
+            ok, frame = cap.read() if cap.isOpened() else (False, None)
+            cap.release()
+            if ok and frame is not None:
+                h, w = frame.shape[:2]
+                return dict(ok=True, brand=brand, url=url, width=w, height=h, note=f"{w}×{h}")
+    brand, url = best_guess or (order[0], None)
+    return dict(ok=False, brand=brand, url=url,
+                note="Port open but no stream — check username/password")
+
+
+_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9\-]*(\.[A-Za-z0-9\-]+)+")
+_RANGE_RE = re.compile(r"(\d+\.\d+\.\d+\.)(\d+)-(\d+)")
+
+
+def parse_entries(text: str) -> list[tuple[str, str | None, str]]:
+    """
+    Parse pasted text into (host, brand, make) tuples.
+
+    Accepts plain IP lists, ranges (10.0.0.20-25), or tables copied from a
+    spreadsheet such as "10.189.36.13<TAB>geovision". A make on the same line
+    picks the brand (Prama -> Hikvision URLs). Header rows and other words
+    are ignored.
+    """
+    seen, out = set(), []
+    for line in text.splitlines():
+        tokens = [t for t in re.split(r"[\s,;|]+", line.strip()) if t]
+        hosts, brand, make = [], None, ""
+        for tok in tokens:
+            m = _RANGE_RE.fullmatch(tok)
+            if m:
+                hosts += [f"{m.group(1)}{i}" for i in range(int(m.group(2)), int(m.group(3)) + 1)]
+                continue
+            try:
+                ipaddress.ip_address(tok)
+                hosts.append(tok)
+                continue
+            except ValueError:
+                pass
+            alias = BRAND_ALIASES.get(tok.lower())
+            if alias:
+                brand, make = alias, tok[:1].upper() + tok[1:].lower()
+                if make.lower() == "geovision":
+                    make = "GeoVision"
+                elif make.lower() == "hikvision":
+                    make = "Hikvision"
+            elif _HOST_RE.fullmatch(tok):           # e.g. cam1.local
+                hosts.append(tok)
+        for h in hosts:
+            if h not in seen:
+                seen.add(h)
+                out.append((h, brand, make or (brand or "")))
+    return out
+
+
+def parse_hosts(text: str) -> list[str]:
+    return [h for h, _, _ in parse_entries(text)]
+
+
+class _DetectSignals(QObject):
+    row = Signal(int, str, str, str)   # row, status, brand, detail
+    result = Signal(int, dict)
+    finished = Signal()
+
+
+class BulkAddDialog(QDialog):
+    """Paste many IPs, give credentials per brand, auto-detect and add."""
+
+    def __init__(self, existing_hosts: set[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Bulk add cameras")
+        self.resize(820, 680)
+        self.existing_hosts = existing_hosts
+        self.results: dict[int, dict] = {}
+        self.hosts: list[str] = []
+        self.makes: list[str] = []
+        self._cancel = False
+        self._pool = None
+
+        self.ip_edit = QPlainTextEdit()
+        self.ip_edit.setPlaceholderText(
+            "One IP per line, or paste a table copied from Excel, e.g.\n"
+            "10.189.36.13    geovision\n10.189.36.31    Prama\n"
+            "A make on the line picks the brand. Ranges like 10.0.0.20-25 work too.")
+        self.ip_edit.setMaximumHeight(150)
+
+        self.brand = QComboBox()
+        self.brand.addItems(["Auto-detect", *BRANDS])
+        self.sub = QCheckBox("Prefer sub-stream (lighter — recommended for big grids)")
+        self.sub.setChecked(True)
+        self.prefix = QLineEdit("Cam")
+
+        cred_box = QGroupBox("Credentials")
+        cg = QGridLayout(cred_box)
+        self.cred_fields = {}
+        for row, b in enumerate(BRANDS):
+            u, p = QLineEdit("admin"), QLineEdit()
+            p.setEchoMode(QLineEdit.EchoMode.Password)
+            p.setPlaceholderText("password")
+            cg.addWidget(QLabel("Hikvision / Prama" if b == "Hikvision" else b), row, 0)
+            cg.addWidget(u, row, 1)
+            cg.addWidget(p, row, 2)
+            self.cred_fields[b] = (u, p)
+
+        opts = QFormLayout()
+        opts.addRow("Brand if not given", self.brand)
+        opts.addRow("Name prefix", self.prefix)
+        opts.addRow("", self.sub)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["IP", "Status", "Brand", "Details"])
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.progress = QProgressBar()
+        self.progress.setVisible(False)
+        self.add_failed = QCheckBox("Also add cameras that failed (best-guess URL, fix later via Edit)")
+
+        self.detect_btn = QPushButton("Detect")
+        self.detect_btn.setDefault(True)
+        self.detect_btn.clicked.connect(self._start)
+        self.add_btn = QPushButton("Add cameras")
+        self.add_btn.setEnabled(False)
+        self.add_btn.clicked.connect(self.accept)
+        cancel = QPushButton("Close")
+        cancel.clicked.connect(self.reject)
+        btns = QHBoxLayout()
+        btns.addWidget(self.progress, 1)
+        btns.addWidget(self.detect_btn)
+        btns.addWidget(self.add_btn)
+        btns.addWidget(cancel)
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("<b>Camera IPs</b>"))
+        lay.addWidget(self.ip_edit)
+        top = QHBoxLayout()
+        top.addLayout(opts, 1)
+        top.addWidget(cred_box, 1)
+        lay.addLayout(top)
+        lay.addWidget(self.table, 1)
+        lay.addWidget(self.add_failed)
+        lay.addLayout(btns)
+
+        self._sig = _DetectSignals()
+        self._sig.row.connect(self._set_row)
+        self._sig.result.connect(self._on_result)
+        self._sig.finished.connect(self._done)
+
+    def _set_row(self, r, status, brand, detail):
+        for c, v in ((1, status), (2, brand), (3, detail)):
+            if v is not None:
+                self.table.setItem(r, c, QTableWidgetItem(v))
+
+    def _start(self):
+        entries = parse_entries(self.ip_edit.toPlainText())
+        self.hosts = [h for h, _, _ in entries]
+        self.makes = [mk for _, _, mk in entries]
+        brands = [b for _, b, _ in entries]
+        if not self.hosts:
+            QMessageBox.information(self, APP_NAME, "Paste at least one IP address.")
+            return
+        self.results.clear()
+        self.table.setRowCount(len(self.hosts))
+        creds = {b: (u.text().strip(), p.text()) for b, (u, p) in self.cred_fields.items()}
+        default_brand, sub = self.brand.currentText(), self.sub.isChecked()
+        todo = []
+        for r, h in enumerate(self.hosts):
+            self.table.setItem(r, 0, QTableWidgetItem(h))
+            label = self._brand_label(brands[r], self.makes[r])
+            if h in self.existing_hosts:
+                self._set_row(r, "Skipped", label, "Already in camera list")
+            else:
+                self._set_row(r, "Queued", label, "")
+                todo.append((r, h, brands[r] or default_brand))
+        if not todo:
+            return
+        self.detect_btn.setEnabled(False)
+        self.add_btn.setEnabled(False)
+        self.progress.setVisible(True)
+        self.progress.setRange(0, len(todo))
+        self.progress.setValue(0)
+        self._cancel = False
+        sig, remaining = self._sig, [len(todo)]
+        lock = threading.Lock()
+
+        def job(r, h, brand):
+            try:
+                sig.row.emit(r, "Checking…", None, "")
+                res = detect_camera(h, creds, brand, sub, cancelled=lambda: self._cancel,
+                                    progress=lambda m: sig.row.emit(r, "Checking…", None, m))
+                sig.result.emit(r, res)
+            except RuntimeError:
+                return
+            finally:
+                with lock:
+                    remaining[0] -= 1
+                    last = remaining[0] == 0
+                if last:
+                    try:
+                        sig.finished.emit()
+                    except RuntimeError:
+                        pass
+
+        self._pool = ThreadPoolExecutor(max_workers=8)
+        for r, h, b in todo:
+            self._pool.submit(job, r, h, b)
+        self._pool.shutdown(wait=False)
+
+    @staticmethod
+    def _brand_label(brand, make):
+        if not brand:
+            return ""
+        return brand if not make or make.lower() == brand.lower() else f"{make} ({brand})"
+
+    def _on_result(self, r, res):
+        self.results[r] = res
+        self.progress.setValue(self.progress.value() + 1)
+        if res["ok"]:
+            self._set_row(r, "✔ OK", self._brand_label(res["brand"], self.makes[r]),
+                          f'{res["note"]}  —  {res["url"]}')
+            self.table.item(r, 1).setForeground(QColor(40, 170, 70))
+        else:
+            self._set_row(r, "✘ Failed", self._brand_label(res.get("brand"), self.makes[r]), res["note"])
+            self.table.item(r, 1).setForeground(QColor(210, 60, 50))
+
+    def _done(self):
+        self.table.resizeColumnToContents(2)
+        self.detect_btn.setEnabled(True)
+        self.detect_btn.setText("Detect again")
+        ok = sum(1 for v in self.results.values() if v["ok"])
+        self.add_btn.setEnabled(bool(self.results))
+        self.add_btn.setText(f"Add {ok} camera(s)" if ok else "Add cameras")
+
+    def cameras(self) -> list[Camera]:
+        cams = []
+        prefix = self.prefix.text().strip()
+        for r in sorted(self.results):
+            res = self.results[r]
+            if not res["ok"] and not (self.add_failed.isChecked() and res.get("url")):
+                continue
+            host = self.hosts[r]
+            brand = res.get("brand") or ""
+            user, pwd = (f.text() for f in self.cred_fields[brand]) if brand in self.cred_fields else ("", "")
+            short = host.split(".")[-1] if host.replace(".", "").isdigit() else host
+            make = self.makes[r] or brand
+            cams.append(Camera(name=f"{prefix} {short} · {make}".strip(), url=res["url"],
+                               username=user.strip(), password=pwd, enabled=True))
+        return cams
+
+    def done(self, code):
+        self._cancel = True
+        super().done(code)
+
+
 # --------------------------------------------------------------------------- main window
 
 class MainWindow(QMainWindow):
@@ -719,6 +1066,7 @@ class MainWindow(QMainWindow):
             return a
 
         tb.addAction(act("＋ Add camera", self.add_camera, "Ctrl+N"))
+        tb.addAction(act("Bulk add / detect…", self.bulk_add, "Ctrl+Shift+N"))
         tb.addSeparator()
         tb.addWidget(QLabel(" Layout "))
         self.layout_combo = QComboBox()
@@ -755,7 +1103,7 @@ class MainWindow(QMainWindow):
         self.cam_list.currentItemChanged.connect(
             lambda cur, _: cur and self._select(cur.data(Qt.ItemDataRole.UserRole)))
         btns = QHBoxLayout()
-        for text, slot in (("Add", self.add_camera), ("Edit", lambda: self.edit_camera(self.selected_id)),
+        for text, slot in (("Add", self.add_camera), ("Bulk…", self.bulk_add), ("Edit", lambda: self.edit_camera(self.selected_id)),
                            ("Remove", lambda: self.remove_camera(self.selected_id))):
             b = QPushButton(text)
             b.clicked.connect(slot)
@@ -774,7 +1122,7 @@ class MainWindow(QMainWindow):
         self.grid = QGridLayout(self.grid_host)
         self.grid.setContentsMargins(2, 2, 2, 2)
         self.grid.setSpacing(2)
-        self.empty_label = QLabel("No cameras yet.\nClick “＋ Add camera” to get started.")
+        self.empty_label = QLabel("No cameras yet.\nClick “＋ Add camera” or “Bulk add / detect…” to get started.")
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_label.setStyleSheet("color:#aaa; font-size:16px;")
 
@@ -868,7 +1216,7 @@ class MainWindow(QMainWindow):
         self.empty_label.setParent(None)
 
         if not visible:
-            msg = ("No cameras yet.\nClick “＋ Add camera” to get started." if not self.cameras
+            msg = ("No cameras yet.\nClick “＋ Add camera” or “Bulk add / detect…” to get started." if not self.cameras
                    else "All cameras are hidden.\nTick them in the sidebar to show them.")
             self.empty_label.setText(msg)
             self.grid.addWidget(self.empty_label, 0, 0)
@@ -946,6 +1294,24 @@ class MainWindow(QMainWindow):
             self._save()
             self._populate_list()
             self.refresh_grid()
+
+    def bulk_add(self):
+        existing = set()
+        for c in self.cameras:
+            try:
+                existing.add(urlsplit(c.url).hostname or c.url)
+            except ValueError:
+                pass
+        dlg = BulkAddDialog(existing, self)
+        if dlg.exec():
+            new = dlg.cameras()
+            if not new:
+                return
+            self.cameras.extend(new)
+            self._save()
+            self._populate_list()
+            self.refresh_grid()
+            self.statusBar().showMessage(f"Added {len(new)} camera(s).", 6000)
 
     def edit_camera(self, cid):
         cam = self._cam(cid)
