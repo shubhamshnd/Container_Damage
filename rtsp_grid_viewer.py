@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
 APP_NAME = "RTSP Camera Grid"
 CONFIG_PATH = Path.home() / ".rtsp_grid_viewer.json"
 DEFAULT_SNAPSHOT_DIR = str(Path.home() / "Pictures" / "rtsp_snapshots")
+IDLE_READ_TIMEOUT_MS = 60_000     # how long a quiet camera may send nothing before we reconnect
 
 LAYOUTS = {
     "Auto": None,
@@ -215,9 +216,13 @@ def open_capture(source, transport: str = "tcp", timeout_ms: int = 8000):
     if isinstance(source, int):
         return cv2.VideoCapture(source)
     params = []
-    for name in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+    # Read timeout is long on purpose: cameras with "smart stream" / low-bitrate-when-idle
+    # send almost no frames on a static scene. A short timeout would drop and reconnect
+    # them, and every reconnect shows grey smear until the next keyframe arrives.
+    for name, ms in (("CAP_PROP_OPEN_TIMEOUT_MSEC", timeout_ms),
+                     ("CAP_PROP_READ_TIMEOUT_MSEC", max(timeout_ms, IDLE_READ_TIMEOUT_MS))):
         if hasattr(cv2, name):
-            params += [getattr(cv2, name), timeout_ms]
+            params += [getattr(cv2, name), ms]
     if hasattr(cv2, "CAP_PROP_HW_ACCELERATION"):    # GPU decode; OpenCV falls back to CPU if unavailable
         params += [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY]
     _gate.acquire(transport)
