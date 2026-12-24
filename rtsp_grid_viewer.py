@@ -784,6 +784,7 @@ class IgnoreAreaCanvas(QWidget):
 
     changed = Signal()
     CORNER_HIT_RADIUS = 10.0
+    EDGE_HIT_RADIUS = 8.0
 
     def __init__(self, shapes=None, frame=None, parent=None):
         super().__init__(parent)
@@ -792,6 +793,7 @@ class IgnoreAreaCanvas(QWidget):
         self._drag_end: QPointF | None = None
         self._active_corner: tuple[int, int] | None = None
         self._hover_corner: tuple[int, int] | None = None
+        self._hover_edge: tuple[int, int] | None = None
         self._image: QImage | None = None
         self.setMinimumSize(480, 270)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -817,6 +819,7 @@ class IgnoreAreaCanvas(QWidget):
             self._shapes.pop()
             self._active_corner = None
             self._hover_corner = None
+            self._hover_edge = None
             self.update()
             self.changed.emit()
 
@@ -827,6 +830,7 @@ class IgnoreAreaCanvas(QWidget):
             self._drag_end = None
             self._active_corner = None
             self._hover_corner = None
+            self._hover_edge = None
             self.update()
             self.changed.emit()
 
@@ -882,11 +886,47 @@ class IgnoreAreaCanvas(QWidget):
                     return (s_idx, p_idx)
         return None
 
+    def _hit_edge(self, pos: QPointF) -> tuple[int, int] | None:
+        ir = self._image_rect()
+        for s_idx in range(len(self._shapes) - 1, -1, -1):
+            shape = self._shapes[s_idx]
+            n = len(shape)
+            if n < 3:
+                continue
+            wpts = [self._to_widget(pt, ir) for pt in shape]
+            for i in range(n):
+                a = wpts[i]
+                b = wpts[(i + 1) % n]
+                mid = QPointF((a.x() + b.x()) / 2.0, (a.y() + b.y()) / 2.0)
+                if math.hypot(pos.x() - mid.x(), pos.y() - mid.y()) <= self.CORNER_HIT_RADIUS:
+                    return (s_idx, i)
+                abx, aby = b.x() - a.x(), b.y() - a.y()
+                len2 = abx * abx + aby * aby
+                if len2 < 1.0:
+                    continue
+                t = ((pos.x() - a.x()) * abx + (pos.y() - a.y()) * aby) / len2
+                if 0.0 < t < 1.0:
+                    proj_x = a.x() + t * abx
+                    proj_y = a.y() + t * aby
+                    if math.hypot(pos.x() - proj_x, pos.y() - proj_y) <= self.EDGE_HIT_RADIUS:
+                        return (s_idx, i)
+        return None
+
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
             hit = self._hit_corner(e.position())
             if hit is not None:
                 self._active_corner = hit
+                self._hover_edge = None
+                self.update()
+                return
+            edge = self._hit_edge(e.position())
+            if edge is not None:
+                s_idx, edge_idx = edge
+                self._shapes[s_idx].insert(edge_idx + 1, self._to_norm(e.position()))
+                self._active_corner = (s_idx, edge_idx + 1)
+                self._hover_edge = None
+                self.changed.emit()
                 self.update()
                 return
             self._drag_start = e.position()
@@ -905,9 +945,16 @@ class IgnoreAreaCanvas(QWidget):
             self.update()
             return
         hit = self._hit_corner(e.position())
-        if hit != self._hover_corner:
+        edge = None if hit is not None else self._hit_edge(e.position())
+        if hit != self._hover_corner or edge != self._hover_edge:
             self._hover_corner = hit
-            self.setCursor(Qt.CursorShape.SizeAllCursor if hit is not None else Qt.CursorShape.CrossCursor)
+            self._hover_edge = edge
+            if hit is not None:
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
+            elif edge is not None:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.setCursor(Qt.CursorShape.CrossCursor)
             self.update()
 
     def mouseReleaseEvent(self, e):
@@ -953,6 +1000,15 @@ class IgnoreAreaCanvas(QWidget):
             p.setBrush(QColor(220, 50, 50, 110))
             p.setPen(QPen(QColor(255, 90, 90), 2))
             p.drawPolygon(QPolygonF(wpts))
+            n = len(wpts)
+            for i in range(n):
+                a = wpts[i]
+                b = wpts[(i + 1) % n]
+                mid = QPointF((a.x() + b.x()) / 2.0, (a.y() + b.y()) / 2.0)
+                ehov = (s_idx, i) == self._hover_edge
+                p.setBrush(QColor(255, 210, 60) if ehov else QColor(255, 255, 255, 170))
+                p.setPen(QPen(QColor(20, 20, 20) if ehov else QColor(220, 50, 50, 180), 1.5))
+                p.drawEllipse(mid, 5.0 if ehov else 3.5, 5.0 if ehov else 3.5)
             for p_idx, wpt in enumerate(wpts):
                 active = (s_idx, p_idx) in (self._active_corner, self._hover_corner)
                 p.setBrush(QColor(255, 210, 60) if active else QColor(255, 255, 255))
@@ -1051,7 +1107,7 @@ class CameraDialog(QDialog):
         ctrl_row.addWidget(clear_btn)
         ctrl_row.addWidget(self.ignore_status, 1)
 
-        ignore_hint = QLabel("Click and drag to draw an ignore area, then drag any corner handle to adjust it.")
+        ignore_hint = QLabel("Drag to draw a box; drag any corner to adjust, or pull any line to add a new point.")
         ignore_hint.setStyleSheet("color: gray;")
         ignore_tab = QWidget()
         ignore_lay = QVBoxLayout(ignore_tab)
