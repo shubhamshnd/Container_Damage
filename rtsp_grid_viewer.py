@@ -50,14 +50,14 @@ try:
     import onnxruntime as ort
 except ImportError:
     ort = None
-from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QImage, QKeySequence, QPainter, QPen
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QImage, QKeySequence, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QGroupBox, QHeaderView, QPlainTextEdit,
     QProgressBar, QTableWidget, QTableWidgetItem, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton,
-    QSizePolicy, QSpinBox, QSplitter, QStatusBar, QToolBar, QVBoxLayout, QWidget,
+    QSizePolicy, QSpinBox, QSplitter, QStatusBar, QTabWidget, QToolBar, QVBoxLayout, QWidget,
 )
 
 APP_NAME = "RTSP Camera Grid"
@@ -69,6 +69,7 @@ HERE = Path(__file__).resolve().parent
 CLIP_MODEL_PATH = HERE / "container_clip.onnx"
 CLIP_TEXT_PATH = HERE / "container_text.npy"
 DETECTIONS_DIR = HERE / "detections"
+IGNORE_AREAS_PATH = HERE / "ignore_areas.json"
 CLIP_N_POS = 3
 CLIP_THRESH = 0.3
 CLIP_CONFIRM = 2
@@ -122,6 +123,7 @@ class Camera:
     rotation: int = 0             # 0 / 90 / 180 / 270
     enabled: bool = True
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+    ignore_areas: list[list[dict[str, float]]] = field(default_factory=list)
 
     def source(self):
         """Value to hand to cv2.VideoCapture."""
@@ -169,20 +171,73 @@ def mask_password(url: str) -> str:
     return url
 
 
+def _normalize_ignore_areas(raw) -> list[list[dict[str, float]]]:
+    shapes: list[list[dict[str, float]]] = []
+    if not isinstance(raw, list):
+        return shapes
+    for shape in raw:
+        if not isinstance(shape, list):
+            continue
+        pts: list[dict[str, float]] = []
+        for pt in shape:
+            if isinstance(pt, dict) and "x" in pt and "y" in pt:
+                try:
+                    x = min(1.0, max(0.0, float(pt["x"])))
+                    y = min(1.0, max(0.0, float(pt["y"])))
+                    pts.append({"x": round(x, 4), "y": round(y, 4)})
+                except (TypeError, ValueError):
+                    pass
+        if len(pts) >= 3:
+            shapes.append(pts)
+    return shapes
+
+
 def load_config():
+    extra_ignores: dict[str, list] = {}
+    if IGNORE_AREAS_PATH.exists():
+        try:
+            idata = json.loads(IGNORE_AREAS_PATH.read_text(encoding="utf-8"))
+            for cid, entry in idata.get("cameras", {}).items():
+                if isinstance(entry, dict) and "ignore_areas" in entry:
+                    extra_ignores[cid] = _normalize_ignore_areas(entry["ignore_areas"])
+        except Exception:
+            pass
     if CONFIG_PATH.exists():
         try:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             s_fields = Settings.__dataclass_fields__
             c_fields = Camera.__dataclass_fields__
             settings = Settings(**{k: v for k, v in data.get("settings", {}).items() if k in s_fields})
-            cams = [Camera(**{k: v for k, v in c.items() if k in c_fields}) for c in data.get("cameras", [])]
+            cams = []
+            for raw_c in data.get("cameras", []):
+                c_dict = {k: v for k, v in raw_c.items() if k in c_fields}
+                if "ignore_areas" in c_dict:
+                    c_dict["ignore_areas"] = _normalize_ignore_areas(c_dict["ignore_areas"])
+                elif c_dict.get("id") in extra_ignores:
+                    c_dict["ignore_areas"] = extra_ignores[c_dict["id"]]
+                cams.append(Camera(**c_dict))
             return settings, cams
         except Exception as exc:  # corrupted config: keep a backup and start fresh
             backup = CONFIG_PATH.with_suffix(".broken.json")
             CONFIG_PATH.replace(backup)
             print(f"Config unreadable ({exc}); moved to {backup}", file=sys.stderr)
     return Settings(), []
+
+
+def save_ignore_areas(cams: list[Camera]):
+    data = {
+        "cameras": {
+            c.id: {
+                "name": c.name,
+                "ignore_areas": c.ignore_areas,
+            }
+            for c in cams
+            if c.ignore_areas
+        }
+    }
+    tmp = IGNORE_AREAS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(IGNORE_AREAS_PATH)
 
 
 def save_config(settings: Settings, cams: list[Camera]):
@@ -194,6 +249,10 @@ def save_config(settings: Settings, cams: list[Camera]):
         os.chmod(CONFIG_PATH, 0o600)        # passwords are stored in this file
     except OSError:
         pass
+    try:
+        save_ignore_areas(cams)
+    except OSError as exc:
+        print(f"Could not save ignore areas ({exc})", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- capture
@@ -418,6 +477,26 @@ def _clip_prep(img):
     return ((img - CLIP_MEAN) / CLIP_STD).transpose(2, 0, 1)
 
 
+def apply_ignore_mask(frame, ignore_areas: list[list[dict[str, float]]]):
+    """Mask out free-style polygon ignore areas on a copy of `frame`."""
+    if not ignore_areas:
+        return frame
+    h, w = frame.shape[:2]
+    if h == 0 or w == 0:
+        return frame
+    masked = frame.copy()
+    for shape in ignore_areas:
+        if len(shape) < 3:
+            continue
+        pts = np.array(
+            [[min(w - 1, max(0, int(round(pt["x"] * w)))),
+              min(h - 1, max(0, int(round(pt["y"] * h))))] for pt in shape],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(masked, [pts], (0, 0, 0))
+    return masked
+
+
 def _clip_container_score(infer, text, frame) -> float:
     """Best container probability over the full frame and four 3/4 crops (0..1)."""
     h, w = frame.shape[:2]
@@ -508,7 +587,8 @@ class ClipDetector:
                 if frame is None or seq == last_seq.get(cid):
                     continue
                 last_seq[cid] = seq
-                sc = _clip_container_score(infer, text, frame)
+                eval_frame = apply_ignore_mask(frame, worker.cam.ignore_areas)
+                sc = _clip_container_score(infer, text, eval_frame)
                 self._emit("scored", cid, sc)
                 streak = streaks.get(cid, 0) + 1 if sc >= CLIP_THRESH else 0
                 streaks[cid] = streak
@@ -625,6 +705,20 @@ class VideoTile(QWidget):
             else:
                 target = r
             p.drawImage(target, self._image)
+            if self.cam.ignore_areas:
+                p.save()
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                p.setBrush(QColor(0, 0, 0, 140))
+                p.setPen(QPen(QColor(230, 80, 80, 180), 1.5))
+                for shape in self.cam.ignore_areas:
+                    if len(shape) >= 3:
+                        poly = QPolygonF([
+                            QPointF(target.x() + pt["x"] * target.width(),
+                                    target.y() + pt["y"] * target.height())
+                            for pt in shape
+                        ])
+                        p.drawPolygon(poly)
+                p.restore()
             if self._state != "live":
                 p.fillRect(r, QColor(0, 0, 0, 150))       # dim stale frame
 
@@ -688,11 +782,153 @@ class _TestSignals(QObject):
     done = Signal(bool, str)
 
 
+class _GrabSignals(QObject):
+    done = Signal(bool, object, str)
+
+
+class IgnoreAreaCanvas(QWidget):
+    """Free-style polygon drawing canvas over a camera preview frame."""
+
+    changed = Signal()
+
+    def __init__(self, shapes=None, frame=None, parent=None):
+        super().__init__(parent)
+        self._shapes: list[list[dict[str, float]]] = _normalize_ignore_areas(shapes or [])
+        self._current: list[dict[str, float]] = []
+        self._last_widget_pt: QPointF | None = None
+        self._image: QImage | None = None
+        self.setMinimumSize(480, 270)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(False)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        if frame is not None:
+            self.set_frame(frame)
+
+    def set_frame(self, frame):
+        if frame is None:
+            self._image = None
+        else:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            h, w = rgb.shape[:2]
+            self._image = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+        self.update()
+
+    def shapes(self) -> list[list[dict[str, float]]]:
+        return [[dict(pt) for pt in shape] for shape in self._shapes]
+
+    def undo(self):
+        if self._shapes:
+            self._shapes.pop()
+            self.update()
+            self.changed.emit()
+
+    def clear(self):
+        if self._shapes or self._current:
+            self._shapes.clear()
+            self._current.clear()
+            self.update()
+            self.changed.emit()
+
+    def _image_rect(self) -> QRect:
+        r = self.rect()
+        if self._image is not None and not self._image.isNull():
+            sz = self._image.size().scaled(r.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        else:
+            # Default 16:9 area when no frame has been captured yet
+            w = r.width()
+            h = int(w * 9 / 16)
+            if h > r.height():
+                h = r.height()
+                w = int(h * 16 / 9)
+            sz = QRect(0, 0, max(1, w), max(1, h)).size()
+        return QRect(
+            QPoint(r.x() + (r.width() - sz.width()) // 2,
+                   r.y() + (r.height() - sz.height()) // 2),
+            sz,
+        )
+
+    def _to_norm(self, pos: QPointF) -> dict[str, float]:
+        ir = self._image_rect()
+        x = min(max(pos.x(), ir.left()), ir.right())
+        y = min(max(pos.y(), ir.top()), ir.bottom())
+        nx = (x - ir.left()) / max(1, ir.width())
+        ny = (y - ir.top()) / max(1, ir.height())
+        return {"x": round(min(1.0, max(0.0, nx)), 4), "y": round(min(1.0, max(0.0, ny)), 4)}
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._current = [self._to_norm(e.position())]
+            self._last_widget_pt = e.position()
+            self.update()
+
+    def mouseMoveEvent(self, e):
+        if (e.buttons() & Qt.MouseButton.LeftButton) and self._current:
+            pos = e.position()
+            if self._last_widget_pt is not None:
+                dx = pos.x() - self._last_widget_pt.x()
+                dy = pos.y() - self._last_widget_pt.y()
+                if dx * dx + dy * dy < 16.0:      # sample every ~4 px for smooth yet compact shapes
+                    return
+            self._current.append(self._to_norm(pos))
+            self._last_widget_pt = pos
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._current:
+            self._current.append(self._to_norm(e.position()))
+            if len(self._current) >= 3:
+                self._shapes.append(self._current)
+                self.changed.emit()
+            self._current = []
+            self._last_widget_pt = None
+            self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        r = self.rect()
+        p.fillRect(r, QColor(14, 15, 18))
+        ir = self._image_rect()
+
+        if self._image is not None and not self._image.isNull():
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.drawImage(ir, self._image)
+        else:
+            p.fillRect(ir, QColor(24, 26, 32))
+            p.setPen(QPen(QColor(70, 75, 85), 1))
+            p.drawRect(ir.adjusted(0, 0, -1, -1))
+            p.setPen(QColor(170, 175, 185))
+            p.drawText(ir, Qt.AlignmentFlag.AlignCenter,
+                       "Click “Capture frame” to load a camera frame\n(or draw free-style ignore shapes directly here)")
+
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for shape in self._shapes:
+            if len(shape) < 3:
+                continue
+            poly = QPolygonF([
+                QPointF(ir.x() + pt["x"] * ir.width(), ir.y() + pt["y"] * ir.height())
+                for pt in shape
+            ])
+            p.setBrush(QColor(220, 50, 50, 110))
+            p.setPen(QPen(QColor(255, 90, 90), 2))
+            p.drawPolygon(poly)
+
+        if len(self._current) >= 2:
+            poly = QPolygonF([
+                QPointF(ir.x() + pt["x"] * ir.width(), ir.y() + pt["y"] * ir.height())
+                for pt in self._current
+            ])
+            p.setBrush(QColor(255, 180, 40, 70))
+            p.setPen(QPen(QColor(255, 200, 60), 2))
+            p.drawPolygon(poly)
+        p.end()
+
+
 class CameraDialog(QDialog):
-    def __init__(self, parent=None, cam: Camera | None = None):
+    def __init__(self, parent=None, cam: Camera | None = None, frame=None):
         super().__init__(parent)
         self.setWindowTitle("Edit camera" if cam else "Add camera")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(620)
+        self.resize(660, 520)
         self._cam_id = cam.id if cam else None
 
         self.name = QLineEdit(cam.name if cam else "")
@@ -744,17 +980,55 @@ class CameraDialog(QDialog):
 
         hint = QLabel("Tip: a webcam index like <b>0</b> or a local video file path also works.")
         hint.setStyleSheet("color: gray;")
+
+        cam_tab = QWidget()
+        cam_lay = QVBoxLayout(cam_tab)
+        cam_lay.addLayout(form)
+        cam_lay.addWidget(hint)
+        cam_lay.addStretch(1)
+
+        # Ignore area tab
+        self.ignore_canvas = IgnoreAreaCanvas(cam.ignore_areas if cam else [], frame)
+        self.capture_btn = QPushButton("Capture frame")
+        self.capture_btn.clicked.connect(self._capture_ignore_frame)
+        undo_btn = QPushButton("Undo")
+        undo_btn.clicked.connect(self.ignore_canvas.undo)
+        clear_btn = QPushButton("Clear all")
+        clear_btn.clicked.connect(self.ignore_canvas.clear)
+        self.ignore_status = QLabel()
+        self.ignore_canvas.changed.connect(self._update_ignore_status)
+        self._update_ignore_status()
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.addWidget(self.capture_btn)
+        ctrl_row.addWidget(undo_btn)
+        ctrl_row.addWidget(clear_btn)
+        ctrl_row.addWidget(self.ignore_status, 1)
+
+        ignore_hint = QLabel("Drag with the left mouse button to draw free-style ignore shapes on the frame.")
+        ignore_hint.setStyleSheet("color: gray;")
+        ignore_tab = QWidget()
+        ignore_lay = QVBoxLayout(ignore_tab)
+        ignore_lay.addWidget(ignore_hint)
+        ignore_lay.addWidget(self.ignore_canvas, 1)
+        ignore_lay.addLayout(ctrl_row)
+
+        tabs = QTabWidget()
+        tabs.addTab(cam_tab, "Camera")
+        tabs.addTab(ignore_tab, "Ignore area")
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
 
         lay = QVBoxLayout(self)
-        lay.addLayout(form)
-        lay.addWidget(hint)
+        lay.addWidget(tabs, 1)
         lay.addWidget(buttons)
 
         self._test_signals = _TestSignals()
         self._test_signals.done.connect(self._test_done)
+        self._grab_signals = _GrabSignals()
+        self._grab_signals.done.connect(self._capture_done)
 
     def _apply_preset(self, key):
         tpl = URL_PRESETS.get(key, "")
@@ -776,10 +1050,52 @@ class CameraDialog(QDialog):
             transport=self.transport.currentText(),
             rotation=int(self.rotation.currentText()),
             enabled=self.enabled.isChecked(),
+            ignore_areas=self.ignore_canvas.shapes(),
         )
         if self._cam_id:
             cam.id = self._cam_id
         return cam
+
+    def _update_ignore_status(self):
+        shapes = self.ignore_canvas.shapes()
+        if not shapes:
+            self.ignore_status.setText("No ignore areas")
+        else:
+            pts = sum(len(s) for s in shapes)
+            self.ignore_status.setText(f"{len(shapes)} area(s) · {pts} point(s)")
+
+    def _capture_ignore_frame(self):
+        cam = self.camera()
+        if not cam.url or "<ip>" in cam.url:
+            self.ignore_status.setText("Enter a valid Stream URL first.")
+            return
+        self.capture_btn.setEnabled(False)
+        self.ignore_status.setText("Capturing frame…")
+        sig = self._grab_signals
+
+        def run():
+            cap = open_capture(cam.source(), cam.transport)
+            ok, frame = (cap.read() if cap.isOpened() else (False, None))
+            cap.release()
+            if ok and frame is not None and cam.rotation in ROTATIONS:
+                frame = cv2.rotate(frame, ROTATIONS[cam.rotation])
+            try:
+                if ok and frame is not None:
+                    sig.done.emit(True, frame, "")
+                else:
+                    sig.done.emit(False, None, "Could not capture frame from stream.")
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _capture_done(self, ok: bool, frame, msg: str):
+        self.capture_btn.setEnabled(True)
+        if ok and frame is not None:
+            self.ignore_canvas.set_frame(frame)
+            self._update_ignore_status()
+        else:
+            self.ignore_status.setText(msg)
 
     def _accept(self):
         if not self.url.text().strip() or "<ip>" in self.url.text():
@@ -1499,7 +1815,9 @@ class MainWindow(QMainWindow):
         if not cam:
             QMessageBox.information(self, APP_NAME, "Select a camera first.")
             return
-        dlg = CameraDialog(self, cam)
+        w = self.workers.get(cid)
+        frame = w.snapshot() if w else None
+        dlg = CameraDialog(self, cam, frame=frame)
         if dlg.exec():
             new = dlg.camera()
             idx = self.cameras.index(cam)
