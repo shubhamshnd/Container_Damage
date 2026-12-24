@@ -45,6 +45,11 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")   # must be set before importing cv2
 import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
 from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -59,6 +64,18 @@ APP_NAME = "RTSP Camera Grid"
 CONFIG_PATH = Path.home() / ".rtsp_grid_viewer.json"
 DEFAULT_SNAPSHOT_DIR = str(Path.home() / "Pictures" / "rtsp_snapshots")
 IDLE_READ_TIMEOUT_MS = 60_000     # how long a quiet camera may send nothing before we reconnect
+
+HERE = Path(__file__).resolve().parent
+CLIP_MODEL_PATH = HERE / "container_clip.onnx"
+CLIP_TEXT_PATH = HERE / "container_text.npy"
+DETECTIONS_DIR = HERE / "detections"
+CLIP_N_POS = 3
+CLIP_THRESH = 0.3
+CLIP_CONFIRM = 2
+CLIP_COOLDOWN = 5.0
+CLIP_INTERVAL = 0.2
+CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], np.float32)
+CLIP_STD = np.array([0.26862954, 0.26130258, 0.27577711], np.float32)
 
 LAYOUTS = {
     "Auto": None,
@@ -265,6 +282,7 @@ class StreamWorker:
         self.max_fps = max(1, max_fps)
         self.signals = StreamSignals()
         self.last_frame = None          # full-resolution BGR frame (for snapshots)
+        self._frame_seq = 0
         self._target = (640, 360)
         self._running = False
         self._lock = threading.Lock()
@@ -285,6 +303,12 @@ class StreamWorker:
     def snapshot(self):
         with self._lock:
             return None if self.last_frame is None else self.last_frame.copy()
+
+    def latest_frame(self):
+        with self._lock:
+            if self.last_frame is None:
+                return None, self._frame_seq
+            return self.last_frame.copy(), self._frame_seq
 
     # --- helpers
     def _emit(self, sig, *args):
@@ -365,6 +389,7 @@ class StreamWorker:
                             frame = cv2.rotate(frame, ROTATIONS[self.cam.rotation])
                         with self._lock:
                             self.last_frame = frame    # snapshots: at most 1/max_fps old
+                            self._frame_seq += 1
                         self._emit("frame", self._to_qimage(frame))
 
                 if not live:                           # play files in real time
@@ -378,6 +403,125 @@ class StreamWorker:
                 self._emit("state", "error", "Stream lost\nreconnecting…")
                 self._sleep(backoff)
                 backoff = min(backoff * 2, 30)
+
+
+# --------------------------------------------------------------------------- CLIP container detector
+
+def _clip_prep(img):
+    """CLIP preprocessing: shortest side -> 224 (bicubic), centre crop, normalise."""
+    h, w = img.shape[:2]
+    s = 224 / min(h, w)
+    img = cv2.resize(img, (max(224, round(w * s)), max(224, round(h * s))), interpolation=cv2.INTER_CUBIC)
+    h, w = img.shape[:2]
+    y, x = (h - 224) // 2, (w - 224) // 2
+    img = cv2.cvtColor(img[y:y + 224, x:x + 224], cv2.COLOR_BGR2RGB).astype(np.float32) / 255
+    return ((img - CLIP_MEAN) / CLIP_STD).transpose(2, 0, 1)
+
+
+def _clip_container_score(infer, text, frame) -> float:
+    """Best container probability over the full frame and four 3/4 crops (0..1)."""
+    h, w = frame.shape[:2]
+    if h == 0 or w == 0:
+        return 0.0
+    ch, cw = max(1, h * 3 // 4), max(1, w * 3 // 4)
+    crops = [frame] + [frame[y:y + ch, x:x + cw] for y in (0, h - ch) for x in (0, w - cw)]
+    emb = infer(np.stack([_clip_prep(c) for c in crops]))
+    logits = 100 * emb @ text.T
+    p = np.exp(logits - logits.max(axis=1, keepdims=True))
+    p /= p.sum(axis=1, keepdims=True)
+    return float(p[:, :CLIP_N_POS].sum(axis=1).max())
+
+
+class _ClipSignals(QObject):
+    scored = Signal(str, float)   # cam_id, score
+    saved = Signal(str, str)      # cam_id, saved_path
+
+
+class ClipDetector:
+    """Runs container_clip.onnx in a background thread across active StreamWorkers."""
+
+    def __init__(self):
+        self.signals = _ClipSignals()
+        self._lock = threading.Lock()
+        self._workers: dict[str, StreamWorker] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self):
+        if not CLIP_MODEL_PATH.exists() or not CLIP_TEXT_PATH.exists():
+            return
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="clip-detector", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def set_workers(self, workers: dict[str, StreamWorker]):
+        with self._lock:
+            self._workers = dict(workers)
+
+    def _emit(self, sig: str, *args):
+        if self._stop.is_set():
+            return
+        try:
+            getattr(self.signals, sig).emit(*args)
+        except RuntimeError:
+            self._stop.set()
+
+    def _run(self):
+        try:
+            text = np.load(CLIP_TEXT_PATH)
+            if ort is not None:
+                sess = ort.InferenceSession(str(CLIP_MODEL_PATH), providers=["CPUExecutionProvider"])
+                infer = lambda batch: sess.run(None, {"image": batch})[0]
+            else:
+                dnn = cv2.dnn.readNetFromONNX(str(CLIP_MODEL_PATH))
+
+                def infer(batch):
+                    dnn.setInput(batch)
+                    return dnn.forward()
+        except Exception as exc:
+            print(f"CLIP detector disabled ({exc})", file=sys.stderr)
+            return
+
+        last_seq: dict[str, int] = {}
+        streaks: dict[str, int] = {}
+        last_save: dict[str, float] = {}
+
+        while not self._stop.is_set():
+            with self._lock:
+                items = list(self._workers.items())
+
+            active_ids = {cid for cid, _ in items}
+            for cid in list(last_seq):
+                if cid not in active_ids:
+                    last_seq.pop(cid, None)
+                    streaks.pop(cid, None)
+
+            for cid, worker in items:
+                if self._stop.is_set():
+                    break
+                frame, seq = worker.latest_frame()
+                if frame is None or seq == last_seq.get(cid):
+                    continue
+                last_seq[cid] = seq
+                sc = _clip_container_score(infer, text, frame)
+                self._emit("scored", cid, sc)
+                streak = streaks.get(cid, 0) + 1 if sc >= CLIP_THRESH else 0
+                streaks[cid] = streak
+                now = time.monotonic()
+                if streak >= CLIP_CONFIRM and now - last_save.get(cid, 0.0) > CLIP_COOLDOWN:
+                    DETECTIONS_DIR.mkdir(parents=True, exist_ok=True)
+                    safe = "".join(ch if ch.isalnum() or ch in "-_ " else "_" for ch in worker.cam.name).strip() or "camera"
+                    path = DETECTIONS_DIR / (f"{safe}_container_{datetime.now():%Y%m%d_%H%M%S_%f}"[:-3] + ".jpg")
+                    cv2.imwrite(str(path), frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                    last_save[cid] = now
+                    self._emit("saved", cid, str(path))
+
+            self._stop.wait(CLIP_INTERVAL)
 
 
 # --------------------------------------------------------------------------- tile widget
@@ -401,6 +545,7 @@ class VideoTile(QWidget):
         self.worker: StreamWorker | None = None
         self._image: QImage | None = None
         self._state, self._message, self._fps = "stopped", "Idle", 0.0
+        self._container_score: float | None = None
         self.keep_aspect = True
         self.show_overlay = True
         self.is_selected = False
@@ -427,6 +572,11 @@ class VideoTile(QWidget):
             self.worker.stop()
         self.worker = None
         self._state, self._message, self._fps = "stopped", "Idle", 0.0
+        self._container_score = None
+
+    def set_container_score(self, score: float):
+        self._container_score = score
+        self.update()
 
     # slots
     def on_frame(self, img: QImage):
@@ -508,10 +658,26 @@ class VideoTile(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.drawEllipse(QPoint(r.width() - 12, bar_h // 2), 5, 5)
 
-        # selection border
+            if self._state == "live" and self._container_score is not None:
+                hit = self._container_score >= CLIP_THRESH
+                label = f"CONTAINER {self._container_score:.2f}" if hit else f"container {self._container_score:.2f}"
+                f = QFont(self.font())
+                f.setPointSize(9)
+                f.setBold(hit)
+                p.setFont(f)
+                rect = QRect(8, r.height() - 28, 126, 20)
+                p.fillRect(rect, QColor(30, 150, 60, 200) if hit else QColor(0, 0, 0, 150))
+                p.setPen(QColor(255, 255, 255) if hit else QColor(200, 200, 200))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+
+        # detection / selection border
         if self.is_selected:
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(70, 150, 255), 2))
+            p.drawRect(r.adjusted(1, 1, -1, -1))
+        elif self._state == "live" and self._container_score is not None and self._container_score >= CLIP_THRESH:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(60, 200, 90), 2))
             p.drawRect(r.adjusted(1, 1, -1, -1))
         p.end()
 
@@ -1049,6 +1215,10 @@ class MainWindow(QMainWindow):
         self.solo_id: str | None = None
         self.selected_id: str | None = None
         self._fillers: list[QWidget] = []
+        self._clip = ClipDetector()
+        self._clip.signals.scored.connect(self._on_clip_score)
+        self._clip.signals.saved.connect(self._on_clip_saved)
+        self._clip.start()
 
         self._build_ui()
         self._populate_list()
@@ -1265,6 +1435,7 @@ class MainWindow(QMainWindow):
         multi = pages > 1 and not self.solo_id
         self.prev_act.setEnabled(multi)
         self.next_act.setEnabled(multi)
+        self._clip.set_workers(self.workers)
         self._update_status()
 
     def _restart_stream(self, cid):
@@ -1468,6 +1639,16 @@ class MainWindow(QMainWindow):
                 t.show_overlay = self.settings.show_overlay
                 t.update()
 
+    def _on_clip_score(self, cid: str, score: float):
+        tile = self.tiles.get(cid)
+        if tile:
+            tile.set_container_score(score)
+
+    def _on_clip_saved(self, cid: str, path: str):
+        cam = self._cam(cid)
+        name = cam.name if cam else cid
+        self.statusBar().showMessage(f"Container detected ({name}) -> {path}", 6000)
+
     def _update_status(self):
         live = sum(1 for t in self.tiles.values() if t._state == "live")
         shown = sum(1 for c in self.cameras if c.enabled)
@@ -1481,6 +1662,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Could not save config: {exc}", 6000)
 
     def closeEvent(self, e):
+        self._clip.stop()
         self._save()
         for t in self.tiles.values():
             t.detach()          # threads are daemons; they exit with the process
