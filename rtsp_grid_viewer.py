@@ -787,22 +787,35 @@ class _GrabSignals(QObject):
 
 
 class IgnoreAreaCanvas(QWidget):
-    """Free-style polygon drawing canvas over a camera preview frame."""
+    """Shape-based ignore-area drawing canvas over a camera preview frame."""
 
+    SHAPES = ("Rectangle", "Circle", "Ellipse", "Triangle", "Polygon")
     changed = Signal()
 
     def __init__(self, shapes=None, frame=None, parent=None):
         super().__init__(parent)
         self._shapes: list[list[dict[str, float]]] = _normalize_ignore_areas(shapes or [])
-        self._current: list[dict[str, float]] = []
-        self._last_widget_pt: QPointF | None = None
+        self._shape_mode: str = "Rectangle"
+        self._drag_start: QPointF | None = None
+        self._drag_end: QPointF | None = None
+        self._poly_pts: list[dict[str, float]] = []
+        self._hover_pt: dict[str, float] | None = None
         self._image: QImage | None = None
         self.setMinimumSize(480, 270)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setMouseTracking(False)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
         if frame is not None:
             self.set_frame(frame)
+
+    def set_shape_mode(self, mode: str):
+        if mode in self.SHAPES:
+            self._shape_mode = mode
+            self._drag_start = None
+            self._drag_end = None
+            self._poly_pts.clear()
+            self._hover_pt = None
+            self.update()
 
     def set_frame(self, frame):
         if frame is None:
@@ -817,15 +830,21 @@ class IgnoreAreaCanvas(QWidget):
         return [[dict(pt) for pt in shape] for shape in self._shapes]
 
     def undo(self):
+        if self._poly_pts:
+            self._poly_pts.pop()
+            self.update()
+            return
         if self._shapes:
             self._shapes.pop()
             self.update()
             self.changed.emit()
 
     def clear(self):
-        if self._shapes or self._current:
+        if self._shapes or self._poly_pts or self._drag_start is not None:
             self._shapes.clear()
-            self._current.clear()
+            self._poly_pts.clear()
+            self._drag_start = None
+            self._drag_end = None
             self.update()
             self.changed.emit()
 
@@ -855,33 +874,111 @@ class IgnoreAreaCanvas(QWidget):
         ny = (y - ir.top()) / max(1, ir.height())
         return {"x": round(min(1.0, max(0.0, nx)), 4), "y": round(min(1.0, max(0.0, ny)), 4)}
 
+    def _to_widget(self, pt: dict[str, float], ir: QRect) -> QPointF:
+        return QPointF(ir.x() + pt["x"] * ir.width(), ir.y() + pt["y"] * ir.height())
+
+    def _build_drag_shape(self, wp0: QPointF, wp1: QPointF) -> list[dict[str, float]]:
+        p0 = self._to_norm(wp0)
+        p1 = self._to_norm(wp1)
+        x0, x1 = sorted((p0["x"], p1["x"]))
+        y0, y1 = sorted((p0["y"], p1["y"]))
+        if self._shape_mode == "Circle":
+            radius = math.hypot(wp1.x() - wp0.x(), wp1.y() - wp0.y())
+            if radius < 4.0:
+                return []
+            steps = 32
+            return [
+                self._to_norm(QPointF(
+                    wp0.x() + radius * math.cos(2 * math.pi * i / steps),
+                    wp0.y() + radius * math.sin(2 * math.pi * i / steps),
+                ))
+                for i in range(steps)
+            ]
+        if x1 - x0 < 0.005 or y1 - y0 < 0.005:
+            return []
+        if self._shape_mode == "Rectangle":
+            return [
+                {"x": x0, "y": y0},
+                {"x": x1, "y": y0},
+                {"x": x1, "y": y1},
+                {"x": x0, "y": y1},
+            ]
+        if self._shape_mode == "Triangle":
+            return [
+                {"x": round((x0 + x1) / 2, 4), "y": y0},
+                {"x": x1, "y": y1},
+                {"x": x0, "y": y1},
+            ]
+        if self._shape_mode == "Ellipse":
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+            steps = 32
+            return [
+                {
+                    "x": round(min(1.0, max(0.0, cx + rx * math.cos(2 * math.pi * i / steps))), 4),
+                    "y": round(min(1.0, max(0.0, cy + ry * math.sin(2 * math.pi * i / steps))), 4),
+                }
+                for i in range(steps)
+            ]
+        return []
+
+    def _finish_polygon(self):
+        if len(self._poly_pts) >= 3:
+            self._shapes.append(list(self._poly_pts))
+            self.changed.emit()
+        self._poly_pts.clear()
+        self._hover_pt = None
+        self.update()
+
     def mousePressEvent(self, e):
+        if self._shape_mode == "Polygon":
+            if e.button() == Qt.MouseButton.RightButton:
+                self._finish_polygon()
+                return
+            if e.button() == Qt.MouseButton.LeftButton:
+                ir = self._image_rect()
+                if len(self._poly_pts) >= 3:
+                    first = self._to_widget(self._poly_pts[0], ir)
+                    if math.hypot(e.position().x() - first.x(), e.position().y() - first.y()) <= 10.0:
+                        self._finish_polygon()
+                        return
+                pt = self._to_norm(e.position())
+                if not self._poly_pts or self._poly_pts[-1] != pt:
+                    self._poly_pts.append(pt)
+                self._hover_pt = pt
+                self.update()
+            return
+
         if e.button() == Qt.MouseButton.LeftButton:
-            self._current = [self._to_norm(e.position())]
-            self._last_widget_pt = e.position()
+            self._drag_start = e.position()
+            self._drag_end = e.position()
             self.update()
 
     def mouseMoveEvent(self, e):
-        if (e.buttons() & Qt.MouseButton.LeftButton) and self._current:
-            pos = e.position()
-            if self._last_widget_pt is not None:
-                dx = pos.x() - self._last_widget_pt.x()
-                dy = pos.y() - self._last_widget_pt.y()
-                if dx * dx + dy * dy < 16.0:      # sample every ~4 px for smooth yet compact shapes
-                    return
-            self._current.append(self._to_norm(pos))
-            self._last_widget_pt = pos
+        if self._shape_mode == "Polygon":
+            if self._poly_pts:
+                self._hover_pt = self._to_norm(e.position())
+                self.update()
+            return
+        if (e.buttons() & Qt.MouseButton.LeftButton) and self._drag_start is not None:
+            self._drag_end = e.position()
             self.update()
 
     def mouseReleaseEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton and self._current:
-            self._current.append(self._to_norm(e.position()))
-            if len(self._current) >= 3:
-                self._shapes.append(self._current)
+        if self._shape_mode == "Polygon":
+            return
+        if e.button() == Qt.MouseButton.LeftButton and self._drag_start is not None:
+            pts = self._build_drag_shape(self._drag_start, e.position())
+            self._drag_start = None
+            self._drag_end = None
+            if len(pts) >= 3:
+                self._shapes.append(pts)
                 self.changed.emit()
-            self._current = []
-            self._last_widget_pt = None
             self.update()
+
+    def mouseDoubleClickEvent(self, e):
+        if self._shape_mode == "Polygon" and e.button() == Qt.MouseButton.LeftButton:
+            self._finish_polygon()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -898,28 +995,38 @@ class IgnoreAreaCanvas(QWidget):
             p.drawRect(ir.adjusted(0, 0, -1, -1))
             p.setPen(QColor(170, 175, 185))
             p.drawText(ir, Qt.AlignmentFlag.AlignCenter,
-                       "Click “Capture frame” to load a camera frame\n(or draw free-style ignore shapes directly here)")
+                       "Click “Capture frame” to load a camera frame\n(or select a shape and draw directly here)")
 
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         for shape in self._shapes:
             if len(shape) < 3:
                 continue
-            poly = QPolygonF([
-                QPointF(ir.x() + pt["x"] * ir.width(), ir.y() + pt["y"] * ir.height())
-                for pt in shape
-            ])
+            poly = QPolygonF([self._to_widget(pt, ir) for pt in shape])
             p.setBrush(QColor(220, 50, 50, 110))
             p.setPen(QPen(QColor(255, 90, 90), 2))
             p.drawPolygon(poly)
 
-        if len(self._current) >= 2:
-            poly = QPolygonF([
-                QPointF(ir.x() + pt["x"] * ir.width(), ir.y() + pt["y"] * ir.height())
-                for pt in self._current
-            ])
+        if self._drag_start is not None and self._drag_end is not None:
+            preview = self._build_drag_shape(self._drag_start, self._drag_end)
+            if len(preview) >= 3:
+                poly = QPolygonF([self._to_widget(pt, ir) for pt in preview])
+                p.setBrush(QColor(255, 180, 40, 70))
+                p.setPen(QPen(QColor(255, 200, 60), 2))
+                p.drawPolygon(poly)
+
+        if self._poly_pts:
+            pts = [self._to_widget(pt, ir) for pt in self._poly_pts]
+            if self._hover_pt is not None:
+                pts.append(self._to_widget(self._hover_pt, ir))
             p.setBrush(QColor(255, 180, 40, 70))
             p.setPen(QPen(QColor(255, 200, 60), 2))
-            p.drawPolygon(poly)
+            if len(pts) >= 3:
+                p.drawPolygon(QPolygonF(pts))
+            else:
+                p.drawPolyline(QPolygonF(pts))
+            p.setBrush(QColor(255, 200, 60))
+            for pt in pts[:len(self._poly_pts)]:
+                p.drawEllipse(pt, 3.5, 3.5)
         p.end()
 
 
@@ -989,6 +1096,9 @@ class CameraDialog(QDialog):
 
         # Ignore area tab
         self.ignore_canvas = IgnoreAreaCanvas(cam.ignore_areas if cam else [], frame)
+        self.shape_combo = QComboBox()
+        self.shape_combo.addItems(IgnoreAreaCanvas.SHAPES)
+        self.shape_combo.currentTextChanged.connect(self._shape_changed)
         self.capture_btn = QPushButton("Capture frame")
         self.capture_btn.clicked.connect(self._capture_ignore_frame)
         undo_btn = QPushButton("Undo")
@@ -1000,16 +1110,19 @@ class CameraDialog(QDialog):
         self._update_ignore_status()
 
         ctrl_row = QHBoxLayout()
+        ctrl_row.addWidget(QLabel("Shape:"))
+        ctrl_row.addWidget(self.shape_combo)
         ctrl_row.addWidget(self.capture_btn)
         ctrl_row.addWidget(undo_btn)
         ctrl_row.addWidget(clear_btn)
         ctrl_row.addWidget(self.ignore_status, 1)
 
-        ignore_hint = QLabel("Drag with the left mouse button to draw free-style ignore shapes on the frame.")
-        ignore_hint.setStyleSheet("color: gray;")
+        self.ignore_hint = QLabel()
+        self.ignore_hint.setStyleSheet("color: gray;")
+        self._shape_changed(self.shape_combo.currentText())
         ignore_tab = QWidget()
         ignore_lay = QVBoxLayout(ignore_tab)
-        ignore_lay.addWidget(ignore_hint)
+        ignore_lay.addWidget(self.ignore_hint)
         ignore_lay.addWidget(self.ignore_canvas, 1)
         ignore_lay.addLayout(ctrl_row)
 
@@ -1055,6 +1168,15 @@ class CameraDialog(QDialog):
         if self._cam_id:
             cam.id = self._cam_id
         return cam
+
+    def _shape_changed(self, mode: str):
+        self.ignore_canvas.set_shape_mode(mode)
+        if mode == "Polygon":
+            self.ignore_hint.setText("Left-click to add points; double-click, right-click, or click the start point to close.")
+        elif mode == "Circle":
+            self.ignore_hint.setText("Click the center and drag outward to draw a Circle.")
+        else:
+            self.ignore_hint.setText(f"Click and drag on the frame to draw a {mode}.")
 
     def _update_ignore_status(self):
         shapes = self.ignore_canvas.shapes()
