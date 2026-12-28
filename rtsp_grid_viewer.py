@@ -53,9 +53,9 @@ except ImportError:
 from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QImage, QKeySequence, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QDoubleSpinBox, QGroupBox, QHeaderView,
-    QPlainTextEdit, QProgressBar, QSlider, QTableWidget, QTableWidgetItem, QComboBox,
-    QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDoubleSpinBox, QGroupBox,
+    QHeaderView, QPlainTextEdit, QProgressBar, QSlider, QTableWidget, QTableWidgetItem,
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
     QMessageBox, QPushButton, QSizePolicy, QSpinBox, QSplitter, QStatusBar, QTabWidget,
     QToolBar, QVBoxLayout, QWidget,
@@ -126,6 +126,7 @@ class Camera:
     enabled: bool = True
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     ignore_areas: list[list[dict[str, float]]] = field(default_factory=list)
+    detect_areas: list[list[dict[str, float]]] = field(default_factory=list)
     detection_threshold: float = CLIP_THRESH
 
     def source(self):
@@ -198,12 +199,16 @@ def _normalize_ignore_areas(raw) -> list[list[dict[str, float]]]:
 
 def load_config():
     extra_ignores: dict[str, list] = {}
+    extra_detects: dict[str, list] = {}
     if IGNORE_AREAS_PATH.exists():
         try:
             idata = json.loads(IGNORE_AREAS_PATH.read_text(encoding="utf-8"))
             for cid, entry in idata.get("cameras", {}).items():
-                if isinstance(entry, dict) and "ignore_areas" in entry:
-                    extra_ignores[cid] = _normalize_ignore_areas(entry["ignore_areas"])
+                if isinstance(entry, dict):
+                    if "ignore_areas" in entry:
+                        extra_ignores[cid] = _normalize_ignore_areas(entry["ignore_areas"])
+                    if "detect_areas" in entry:
+                        extra_detects[cid] = _normalize_ignore_areas(entry["detect_areas"])
         except Exception:
             pass
     if CONFIG_PATH.exists():
@@ -219,6 +224,10 @@ def load_config():
                     c_dict["ignore_areas"] = _normalize_ignore_areas(c_dict["ignore_areas"])
                 elif c_dict.get("id") in extra_ignores:
                     c_dict["ignore_areas"] = extra_ignores[c_dict["id"]]
+                if "detect_areas" in c_dict:
+                    c_dict["detect_areas"] = _normalize_ignore_areas(c_dict["detect_areas"])
+                elif c_dict.get("id") in extra_detects:
+                    c_dict["detect_areas"] = extra_detects[c_dict["id"]]
                 if "detection_threshold" in c_dict:
                     try:
                         c_dict["detection_threshold"] = round(min(1.0, max(0.05, float(c_dict["detection_threshold"]))), 2)
@@ -239,9 +248,10 @@ def save_ignore_areas(cams: list[Camera]):
             c.id: {
                 "name": c.name,
                 "ignore_areas": c.ignore_areas,
+                "detect_areas": c.detect_areas,
             }
             for c in cams
-            if c.ignore_areas
+            if c.ignore_areas or c.detect_areas
         }
     }
     tmp = IGNORE_AREAS_PATH.with_suffix(".tmp")
@@ -491,8 +501,16 @@ def _clip_prep(img):
     return ((img - CLIP_MEAN) / CLIP_STD).transpose(2, 0, 1)
 
 
+def _poly_points(shape, w: int, h: int) -> np.ndarray:
+    return np.array(
+        [[min(w - 1, max(0, int(round(pt["x"] * w)))),
+          min(h - 1, max(0, int(round(pt["y"] * h))))] for pt in shape],
+        dtype=np.int32,
+    )
+
+
 def apply_ignore_mask(frame, ignore_areas: list[list[dict[str, float]]]):
-    """Mask out free-style polygon ignore areas on a copy of `frame`."""
+    """Mask out polygon ignore areas on a copy of `frame`."""
     if not ignore_areas:
         return frame
     h, w = frame.shape[:2]
@@ -502,13 +520,44 @@ def apply_ignore_mask(frame, ignore_areas: list[list[dict[str, float]]]):
     for shape in ignore_areas:
         if len(shape) < 3:
             continue
-        pts = np.array(
-            [[min(w - 1, max(0, int(round(pt["x"] * w)))),
-              min(h - 1, max(0, int(round(pt["y"] * h))))] for pt in shape],
-            dtype=np.int32,
-        )
-        cv2.fillPoly(masked, [pts], (0, 0, 0))
+        cv2.fillPoly(masked, [_poly_points(shape, w, h)], (0, 0, 0))
     return masked
+
+
+def apply_detection_masks(
+    frame,
+    ignore_areas: list[list[dict[str, float]]],
+    detect_areas: list[list[dict[str, float]]],
+):
+    """
+    Prepare a copy of `frame` for container detection:
+      - When `detect_areas` is non-empty, only keep pixels inside those polygons
+        (cropped to their bounding box so CLIP focuses on the selected zone).
+      - Exclude pixels inside `ignore_areas`.
+    Returns None if no active pixels remain.
+    """
+    if not ignore_areas and not detect_areas:
+        return frame
+    h, w = frame.shape[:2]
+    if h == 0 or w == 0:
+        return None
+    if not detect_areas:
+        return apply_ignore_mask(frame, ignore_areas)
+
+    keep = np.zeros((h, w), dtype=np.uint8)
+    for shape in detect_areas:
+        if len(shape) >= 3:
+            cv2.fillPoly(keep, [_poly_points(shape, w, h)], 255)
+    for shape in ignore_areas:
+        if len(shape) >= 3:
+            cv2.fillPoly(keep, [_poly_points(shape, w, h)], 0)
+
+    ys, xs = np.where(keep > 0)
+    if len(xs) == 0:
+        return None
+    masked = frame.copy()
+    masked[keep == 0] = 0
+    return masked[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
 
 
 def _clip_container_score(infer, text, frame) -> float:
@@ -601,8 +650,10 @@ class ClipDetector:
                 if frame is None or seq == last_seq.get(cid):
                     continue
                 last_seq[cid] = seq
-                eval_frame = apply_ignore_mask(frame, worker.cam.ignore_areas)
-                sc = _clip_container_score(infer, text, eval_frame)
+                eval_frame = apply_detection_masks(
+                    frame, worker.cam.ignore_areas, worker.cam.detect_areas
+                )
+                sc = 0.0 if eval_frame is None else _clip_container_score(infer, text, eval_frame)
                 self._emit("scored", cid, sc)
                 thresh = worker.cam.detection_threshold
                 streak = streaks.get(cid, 0) + 1 if sc >= thresh else 0
@@ -788,15 +839,38 @@ class _GrabSignals(QObject):
 
 
 class IgnoreAreaCanvas(QWidget):
-    """Drag-to-draw and corner-adjustable 4-point mask canvas over a camera preview frame."""
+    """Drag-to-draw and corner-adjustable mask canvas supporting red ignore & green detect areas."""
 
     changed = Signal()
     CORNER_HIT_RADIUS = 10.0
     EDGE_HIT_RADIUS = 8.0
 
-    def __init__(self, shapes=None, frame=None, parent=None):
+    _COLORS = {
+        "ignore": (
+            QColor(220, 50, 50, 110),
+            QColor(255, 90, 90),
+            QColor(220, 50, 50, 180),
+            QColor(220, 50, 50),
+            QColor(255, 180, 40, 70),
+            QColor(255, 200, 60),
+        ),
+        "detect": (
+            QColor(40, 190, 80, 110),
+            QColor(70, 230, 110),
+            QColor(40, 190, 80, 180),
+            QColor(40, 190, 80),
+            QColor(70, 230, 110, 70),
+            QColor(90, 245, 130),
+        ),
+    }
+
+    def __init__(self, ignore_shapes=None, detect_shapes=None, frame=None, parent=None):
         super().__init__(parent)
-        self._shapes: list[list[dict[str, float]]] = _normalize_ignore_areas(shapes or [])
+        self._shapes: list[tuple[str, list[dict[str, float]]]] = (
+            [("ignore", s) for s in _normalize_ignore_areas(ignore_shapes or [])]
+            + [("detect", s) for s in _normalize_ignore_areas(detect_shapes or [])]
+        )
+        self._mode: str = "ignore"
         self._drag_start: QPointF | None = None
         self._drag_end: QPointF | None = None
         self._active_corner: tuple[int, int] | None = None
@@ -810,6 +884,10 @@ class IgnoreAreaCanvas(QWidget):
         if frame is not None:
             self.set_frame(frame)
 
+    def set_mode(self, mode: str):
+        if mode in ("ignore", "detect"):
+            self._mode = mode
+
     def set_frame(self, frame):
         if frame is None:
             self._image = None
@@ -819,8 +897,11 @@ class IgnoreAreaCanvas(QWidget):
             self._image = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
         self.update()
 
-    def shapes(self) -> list[list[dict[str, float]]]:
-        return [[dict(pt) for pt in shape] for shape in self._shapes]
+    def ignore_shapes(self) -> list[list[dict[str, float]]]:
+        return [[dict(pt) for pt in shape] for kind, shape in self._shapes if kind == "ignore"]
+
+    def detect_shapes(self) -> list[list[dict[str, float]]]:
+        return [[dict(pt) for pt in shape] for kind, shape in self._shapes if kind == "detect"]
 
     def undo(self):
         if self._shapes:
@@ -888,7 +969,8 @@ class IgnoreAreaCanvas(QWidget):
     def _hit_corner(self, pos: QPointF) -> tuple[int, int] | None:
         ir = self._image_rect()
         for s_idx in range(len(self._shapes) - 1, -1, -1):
-            for p_idx, pt in enumerate(self._shapes[s_idx]):
+            _, shape = self._shapes[s_idx]
+            for p_idx, pt in enumerate(shape):
                 wpt = self._to_widget(pt, ir)
                 if math.hypot(pos.x() - wpt.x(), pos.y() - wpt.y()) <= self.CORNER_HIT_RADIUS:
                     return (s_idx, p_idx)
@@ -897,7 +979,7 @@ class IgnoreAreaCanvas(QWidget):
     def _hit_edge(self, pos: QPointF) -> tuple[int, int] | None:
         ir = self._image_rect()
         for s_idx in range(len(self._shapes) - 1, -1, -1):
-            shape = self._shapes[s_idx]
+            _, shape = self._shapes[s_idx]
             n = len(shape)
             if n < 3:
                 continue
@@ -931,7 +1013,7 @@ class IgnoreAreaCanvas(QWidget):
             edge = self._hit_edge(e.position())
             if edge is not None:
                 s_idx, edge_idx = edge
-                self._shapes[s_idx].insert(edge_idx + 1, self._to_norm(e.position()))
+                self._shapes[s_idx][1].insert(edge_idx + 1, self._to_norm(e.position()))
                 self._active_corner = (s_idx, edge_idx + 1)
                 self._hover_edge = None
                 self.changed.emit()
@@ -944,8 +1026,8 @@ class IgnoreAreaCanvas(QWidget):
     def mouseMoveEvent(self, e):
         if self._active_corner is not None and (e.buttons() & Qt.MouseButton.LeftButton):
             s_idx, p_idx = self._active_corner
-            if 0 <= s_idx < len(self._shapes) and 0 <= p_idx < len(self._shapes[s_idx]):
-                self._shapes[s_idx][p_idx] = self._to_norm(e.position())
+            if 0 <= s_idx < len(self._shapes) and 0 <= p_idx < len(self._shapes[s_idx][1]):
+                self._shapes[s_idx][1][p_idx] = self._to_norm(e.position())
                 self.update()
             return
         if (e.buttons() & Qt.MouseButton.LeftButton) and self._drag_start is not None:
@@ -968,8 +1050,8 @@ class IgnoreAreaCanvas(QWidget):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton and self._active_corner is not None:
             s_idx, p_idx = self._active_corner
-            if 0 <= s_idx < len(self._shapes) and 0 <= p_idx < len(self._shapes[s_idx]):
-                self._shapes[s_idx][p_idx] = self._to_norm(e.position())
+            if 0 <= s_idx < len(self._shapes) and 0 <= p_idx < len(self._shapes[s_idx][1]):
+                self._shapes[s_idx][1][p_idx] = self._to_norm(e.position())
                 self.changed.emit()
             self._active_corner = None
             self.update()
@@ -979,7 +1061,7 @@ class IgnoreAreaCanvas(QWidget):
             self._drag_start = None
             self._drag_end = None
             if len(pts) >= 3:
-                self._shapes.append(pts)
+                self._shapes.append((self._mode, pts))
                 self.changed.emit()
             self.update()
 
@@ -998,15 +1080,16 @@ class IgnoreAreaCanvas(QWidget):
             p.drawRect(ir.adjusted(0, 0, -1, -1))
             p.setPen(QColor(170, 175, 185))
             p.drawText(ir, Qt.AlignmentFlag.AlignCenter,
-                       "Click “Capture frame” to load a camera frame\n(or drag to draw an ignore area and adjust its corners)")
+                       "Click “Capture frame” to load a camera frame\n(or drag to draw a mask area and adjust its corners)")
 
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        for s_idx, shape in enumerate(self._shapes):
+        for s_idx, (kind, shape) in enumerate(self._shapes):
             if len(shape) < 3:
                 continue
+            fill, stroke, mid_pen, corner_pen, _, _ = self._COLORS.get(kind, self._COLORS["ignore"])
             wpts = [self._to_widget(pt, ir) for pt in shape]
-            p.setBrush(QColor(220, 50, 50, 110))
-            p.setPen(QPen(QColor(255, 90, 90), 2))
+            p.setBrush(fill)
+            p.setPen(QPen(stroke, 2))
             p.drawPolygon(QPolygonF(wpts))
             n = len(wpts)
             for i in range(n):
@@ -1015,20 +1098,21 @@ class IgnoreAreaCanvas(QWidget):
                 mid = QPointF((a.x() + b.x()) / 2.0, (a.y() + b.y()) / 2.0)
                 ehov = (s_idx, i) == self._hover_edge
                 p.setBrush(QColor(255, 210, 60) if ehov else QColor(255, 255, 255, 170))
-                p.setPen(QPen(QColor(20, 20, 20) if ehov else QColor(220, 50, 50, 180), 1.5))
+                p.setPen(QPen(QColor(20, 20, 20) if ehov else mid_pen, 1.5))
                 p.drawEllipse(mid, 5.0 if ehov else 3.5, 5.0 if ehov else 3.5)
             for p_idx, wpt in enumerate(wpts):
                 active = (s_idx, p_idx) in (self._active_corner, self._hover_corner)
                 p.setBrush(QColor(255, 210, 60) if active else QColor(255, 255, 255))
-                p.setPen(QPen(QColor(220, 50, 50) if not active else QColor(20, 20, 20), 2))
+                p.setPen(QPen(QColor(20, 20, 20) if active else corner_pen, 2))
                 p.drawEllipse(wpt, 6.0 if active else 5.0, 6.0 if active else 5.0)
 
         if self._drag_start is not None and self._drag_end is not None:
             preview = self._build_rect_shape(self._drag_start, self._drag_end)
             if len(preview) >= 3:
+                _, _, _, _, p_fill, p_stroke = self._COLORS.get(self._mode, self._COLORS["ignore"])
                 poly = QPolygonF([self._to_widget(pt, ir) for pt in preview])
-                p.setBrush(QColor(255, 180, 40, 70))
-                p.setPen(QPen(QColor(255, 200, 60), 2))
+                p.setBrush(p_fill)
+                p.setPen(QPen(p_stroke, 2))
                 p.drawPolygon(poly)
         p.end()
 
@@ -1097,8 +1181,30 @@ class CameraDialog(QDialog):
         cam_lay.addWidget(hint)
         cam_lay.addStretch(1)
 
-        # Ignore area tab
-        self.ignore_canvas = IgnoreAreaCanvas(cam.ignore_areas if cam else [], frame)
+        # Mask areas tab (Ignore area + Detect area)
+        self.ignore_canvas = IgnoreAreaCanvas(
+            cam.ignore_areas if cam else [],
+            cam.detect_areas if cam else [],
+            frame,
+        )
+        self.ignore_mode_btn = QPushButton("Ignore area")
+        self.ignore_mode_btn.setCheckable(True)
+        self.ignore_mode_btn.setChecked(True)
+        self.ignore_mode_btn.setStyleSheet(
+            "QPushButton:checked { background: #7a2424; color: #fff; border: 1px solid #e05555; font-weight: bold; }"
+        )
+        self.detect_mode_btn = QPushButton("Detect area")
+        self.detect_mode_btn.setCheckable(True)
+        self.detect_mode_btn.setStyleSheet(
+            "QPushButton:checked { background: #1f6b35; color: #fff; border: 1px solid #46d970; font-weight: bold; }"
+        )
+        self._mask_mode_group = QButtonGroup(self)
+        self._mask_mode_group.setExclusive(True)
+        self._mask_mode_group.addButton(self.ignore_mode_btn)
+        self._mask_mode_group.addButton(self.detect_mode_btn)
+        self.ignore_mode_btn.toggled.connect(lambda on: on and self._mask_mode_changed("ignore"))
+        self.detect_mode_btn.toggled.connect(lambda on: on and self._mask_mode_changed("detect"))
+
         self.capture_btn = QPushButton("Capture frame")
         self.capture_btn.clicked.connect(self._capture_ignore_frame)
         undo_btn = QPushButton("Undo")
@@ -1109,17 +1215,24 @@ class CameraDialog(QDialog):
         self.ignore_canvas.changed.connect(self._update_ignore_status)
         self._update_ignore_status()
 
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("Mask type:"))
+        mode_row.addWidget(self.ignore_mode_btn)
+        mode_row.addWidget(self.detect_mode_btn)
+        self.ignore_hint = QLabel()
+        self.ignore_hint.setStyleSheet("color: gray;")
+        mode_row.addWidget(self.ignore_hint, 1)
+        self._mask_mode_changed("ignore")
+
         ctrl_row = QHBoxLayout()
         ctrl_row.addWidget(self.capture_btn)
         ctrl_row.addWidget(undo_btn)
         ctrl_row.addWidget(clear_btn)
         ctrl_row.addWidget(self.ignore_status, 1)
 
-        ignore_hint = QLabel("Drag to draw a box; drag any corner to adjust, or pull any line to add a new point.")
-        ignore_hint.setStyleSheet("color: gray;")
         ignore_tab = QWidget()
         ignore_lay = QVBoxLayout(ignore_tab)
-        ignore_lay.addWidget(ignore_hint)
+        ignore_lay.addLayout(mode_row)
         ignore_lay.addWidget(self.ignore_canvas, 1)
         ignore_lay.addLayout(ctrl_row)
 
@@ -1180,7 +1293,7 @@ class CameraDialog(QDialog):
 
         tabs = QTabWidget()
         tabs.addTab(cam_tab, "Camera")
-        tabs.addTab(ignore_tab, "Ignore area")
+        tabs.addTab(ignore_tab, "Mask areas")
         tabs.addTab(detect_tab, "Detection")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -1217,20 +1330,33 @@ class CameraDialog(QDialog):
             transport=self.transport.currentText(),
             rotation=int(self.rotation.currentText()),
             enabled=self.enabled.isChecked(),
-            ignore_areas=self.ignore_canvas.shapes(),
+            ignore_areas=self.ignore_canvas.ignore_shapes(),
+            detect_areas=self.ignore_canvas.detect_shapes(),
             detection_threshold=round(self.detect_thresh.value(), 2),
         )
         if self._cam_id:
             cam.id = self._cam_id
         return cam
 
-    def _update_ignore_status(self):
-        shapes = self.ignore_canvas.shapes()
-        if not shapes:
-            self.ignore_status.setText("No ignore areas")
+    def _mask_mode_changed(self, mode: str):
+        self.ignore_canvas.set_mode(mode)
+        if mode == "detect":
+            self.ignore_hint.setText("Green: detect containers only inside this area (drag corners or pull lines).")
         else:
-            pts = sum(len(s) for s in shapes)
-            self.ignore_status.setText(f"{len(shapes)} area(s) · {pts} point(s)")
+            self.ignore_hint.setText("Red: ignore this area during detection (drag corners or pull lines).")
+
+    def _update_ignore_status(self):
+        ig = self.ignore_canvas.ignore_shapes()
+        dt = self.ignore_canvas.detect_shapes()
+        if not ig and not dt:
+            self.ignore_status.setText("No mask areas")
+        else:
+            parts = []
+            if ig:
+                parts.append(f"{len(ig)} ignore")
+            if dt:
+                parts.append(f"{len(dt)} detect")
+            self.ignore_status.setText(" · ".join(parts))
 
     def _capture_ignore_frame(self):
         cam = self.camera()
