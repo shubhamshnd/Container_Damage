@@ -53,11 +53,12 @@ except ImportError:
 from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QImage, QKeySequence, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QGroupBox, QHeaderView, QPlainTextEdit,
-    QProgressBar, QTableWidget, QTableWidgetItem, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton,
-    QSizePolicy, QSpinBox, QSplitter, QStatusBar, QTabWidget, QToolBar, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QDoubleSpinBox, QGroupBox, QHeaderView,
+    QPlainTextEdit, QProgressBar, QSlider, QTableWidget, QTableWidgetItem, QComboBox,
+    QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
+    QMessageBox, QPushButton, QSizePolicy, QSpinBox, QSplitter, QStatusBar, QTabWidget,
+    QToolBar, QVBoxLayout, QWidget,
 )
 
 APP_NAME = "RTSP Camera Grid"
@@ -125,6 +126,7 @@ class Camera:
     enabled: bool = True
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     ignore_areas: list[list[dict[str, float]]] = field(default_factory=list)
+    detection_threshold: float = CLIP_THRESH
 
     def source(self):
         """Value to hand to cv2.VideoCapture."""
@@ -217,6 +219,11 @@ def load_config():
                     c_dict["ignore_areas"] = _normalize_ignore_areas(c_dict["ignore_areas"])
                 elif c_dict.get("id") in extra_ignores:
                     c_dict["ignore_areas"] = extra_ignores[c_dict["id"]]
+                if "detection_threshold" in c_dict:
+                    try:
+                        c_dict["detection_threshold"] = round(min(1.0, max(0.05, float(c_dict["detection_threshold"]))), 2)
+                    except (TypeError, ValueError):
+                        c_dict["detection_threshold"] = CLIP_THRESH
                 cams.append(Camera(**c_dict))
             return settings, cams
         except Exception as exc:  # corrupted config: keep a backup and start fresh
@@ -597,7 +604,8 @@ class ClipDetector:
                 eval_frame = apply_ignore_mask(frame, worker.cam.ignore_areas)
                 sc = _clip_container_score(infer, text, eval_frame)
                 self._emit("scored", cid, sc)
-                streak = streaks.get(cid, 0) + 1 if sc >= CLIP_THRESH else 0
+                thresh = worker.cam.detection_threshold
+                streak = streaks.get(cid, 0) + 1 if sc >= thresh else 0
                 streaks[cid] = streak
                 now = time.monotonic()
                 if streak >= CLIP_CONFIRM and now - last_save.get(cid, 0.0) > CLIP_COOLDOWN:
@@ -746,7 +754,7 @@ class VideoTile(QWidget):
             p.drawEllipse(QPoint(r.width() - 12, bar_h // 2), 5, 5)
 
             if self._state == "live" and self._container_score is not None:
-                hit = self._container_score >= CLIP_THRESH
+                hit = self._container_score >= self.cam.detection_threshold
                 label = f"CONTAINER {self._container_score:.2f}" if hit else f"container {self._container_score:.2f}"
                 f = QFont(self.font())
                 f.setPointSize(9)
@@ -762,7 +770,7 @@ class VideoTile(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(70, 150, 255), 2))
             p.drawRect(r.adjusted(1, 1, -1, -1))
-        elif self._state == "live" and self._container_score is not None and self._container_score >= CLIP_THRESH:
+        elif self._state == "live" and self._container_score is not None and self._container_score >= self.cam.detection_threshold:
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(60, 200, 90), 2))
             p.drawRect(r.adjusted(1, 1, -1, -1))
@@ -1115,9 +1123,65 @@ class CameraDialog(QDialog):
         ignore_lay.addWidget(self.ignore_canvas, 1)
         ignore_lay.addLayout(ctrl_row)
 
+        # Detection threshold tab
+        thresh_val = cam.detection_threshold if cam else CLIP_THRESH
+        self.detect_thresh = QDoubleSpinBox()
+        self.detect_thresh.setRange(0.05, 1.00)
+        self.detect_thresh.setSingleStep(0.05)
+        self.detect_thresh.setDecimals(2)
+        self.detect_thresh.setValue(thresh_val)
+
+        self.detect_slider = QSlider(Qt.Orientation.Horizontal)
+        self.detect_slider.setRange(5, 100)
+        self.detect_slider.setValue(int(round(thresh_val * 100)))
+
+        self.detect_pct_label = QLabel(f"{int(round(thresh_val * 100))}%")
+        self.detect_pct_label.setMinimumWidth(40)
+
+        def _on_spin(val: float):
+            pct = int(round(val * 100))
+            self.detect_slider.blockSignals(True)
+            self.detect_slider.setValue(pct)
+            self.detect_slider.blockSignals(False)
+            self.detect_pct_label.setText(f"{pct}%")
+
+        def _on_slider(pct: int):
+            self.detect_thresh.blockSignals(True)
+            self.detect_thresh.setValue(pct / 100.0)
+            self.detect_thresh.blockSignals(False)
+            self.detect_pct_label.setText(f"{pct}%")
+
+        self.detect_thresh.valueChanged.connect(_on_spin)
+        self.detect_slider.valueChanged.connect(_on_slider)
+
+        reset_thresh_btn = QPushButton(f"Reset ({CLIP_THRESH:.2f})")
+        reset_thresh_btn.clicked.connect(lambda: self.detect_thresh.setValue(CLIP_THRESH))
+
+        thresh_row = QHBoxLayout()
+        thresh_row.addWidget(self.detect_slider, 1)
+        thresh_row.addWidget(self.detect_thresh)
+        thresh_row.addWidget(self.detect_pct_label)
+        thresh_row.addWidget(reset_thresh_btn)
+
+        detect_form = QFormLayout()
+        detect_form.addRow("Container detection threshold", thresh_row)
+        detect_hint = QLabel(
+            "Images are captured only when this camera's container detection score reaches or exceeds "
+            f"this value (e.g. 0.80 = 80%; default {CLIP_THRESH:.2f})."
+        )
+        detect_hint.setWordWrap(True)
+        detect_hint.setStyleSheet("color: gray;")
+
+        detect_tab = QWidget()
+        detect_lay = QVBoxLayout(detect_tab)
+        detect_lay.addLayout(detect_form)
+        detect_lay.addWidget(detect_hint)
+        detect_lay.addStretch(1)
+
         tabs = QTabWidget()
         tabs.addTab(cam_tab, "Camera")
         tabs.addTab(ignore_tab, "Ignore area")
+        tabs.addTab(detect_tab, "Detection")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self._accept)
@@ -1153,6 +1217,7 @@ class CameraDialog(QDialog):
             rotation=int(self.rotation.currentText()),
             enabled=self.enabled.isChecked(),
             ignore_areas=self.ignore_canvas.shapes(),
+            detection_threshold=round(self.detect_thresh.value(), 2),
         )
         if self._cam_id:
             cam.id = self._cam_id
