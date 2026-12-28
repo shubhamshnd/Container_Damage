@@ -1189,6 +1189,7 @@ class CameraDialog(QDialog):
 
         lay = QVBoxLayout(self)
         lay.addWidget(tabs, 1)
+
         lay.addWidget(buttons)
 
         self._test_signals = _TestSignals()
