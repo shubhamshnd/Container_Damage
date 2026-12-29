@@ -75,7 +75,12 @@ CLIP_N_POS = 3
 CLIP_THRESH = 0.3
 CLIP_CONFIRM = 2
 CLIP_COOLDOWN = 5.0
-CLIP_INTERVAL = 0.2
+CLIP_INTERVAL = 0.2      # minimum pause between checks of one camera
+CLIP_THREADS = 2         # CPU threads for the model; the rest stay free for video decoding
+# Scene-change gate: the model is skipped while the picture has not changed since its last run.
+CLIP_CHANGE_LEVEL = 8        # grey levels (0-255) a thumbnail pixel must move to count as changed
+CLIP_CHANGE_RATIO = 0.005    # share of changed pixels that triggers a check; lower = more sensitive
+CLIP_RECHECK = 10.0          # run the model at least this often (s), even on a still scene
 CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], np.float32)
 CLIP_STD = np.array([0.26862954, 0.26130258, 0.27577711], np.float32)
 
@@ -367,6 +372,7 @@ class StreamWorker:
         self.last_frame = None          # full-resolution BGR frame (for snapshots)
         self._frame_seq = 0
         self._target = (640, 360)
+        self.ui_busy = False            # a frame is queued for the GUI and not shown yet
         self._running = False
         self._lock = threading.Lock()
         self._thread = None
@@ -391,7 +397,8 @@ class StreamWorker:
         with self._lock:
             if self.last_frame is None:
                 return None, self._frame_seq
-            return self.last_frame.copy(), self._frame_seq
+            # no copy: the capture loop replaces this array, it never writes into it
+            return self.last_frame, self._frame_seq
 
     # --- helpers
     def _emit(self, sig, *args):
@@ -473,7 +480,9 @@ class StreamWorker:
                         with self._lock:
                             self.last_frame = frame    # snapshots: at most 1/max_fps old
                             self._frame_seq += 1
-                        self._emit("frame", self._to_qimage(frame))
+                        if not self.ui_busy:       # slow GUI: drop frames, don't queue them up
+                            self.ui_busy = True
+                            self._emit("frame", self._to_qimage(frame))
 
                 if not live:                           # play files in real time
                     delay = frame_period - (time.monotonic() - loop_start)
@@ -552,22 +561,40 @@ def apply_detection_masks(
         if len(shape) >= 3:
             cv2.fillPoly(keep, [_poly_points(shape, w, h)], 0)
 
-    ys, xs = np.where(keep > 0)
-    if len(xs) == 0:
+    x, y, bw, bh = cv2.boundingRect(keep)
+    if bw == 0 or bh == 0:
         return None
-    masked = frame.copy()
-    masked[keep == 0] = 0
-    return masked[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    zone = np.s_[y:y + bh, x:x + bw]
+    return cv2.bitwise_and(frame[zone], frame[zone], mask=keep[zone])
+
+
+def _scene_thumb(frame) -> np.ndarray:
+    return cv2.cvtColor(cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+
+
+def _scene_changed(a, b) -> bool:
+    return float((cv2.absdiff(a, b) > CLIP_CHANGE_LEVEL).mean()) > CLIP_CHANGE_RATIO
+
+
+def _clip_crops(frame) -> list:
+    """Full frame and four 3/4 crops, plus squares along the long side of strip-shaped zones."""
+    h, w = frame.shape[:2]
+    ch, cw = max(1, h * 3 // 4), max(1, w * 3 // 4)
+    crops = [frame] + [frame[y:y + ch, x:x + cw] for y in (0, h - ch) for x in (0, w - cw)]
+    side, length = min(h, w), max(h, w)
+    if length > 2 * side:       # _clip_prep centre-crops, so the ends of a strip would never be seen
+        # ponytail: capped at 8 squares, so zones longer than 8:1 still have gaps
+        for o in np.linspace(0, length - side, min(8, math.ceil(length / side))).astype(int):
+            crops.append(frame[:, o:o + side] if w > h else frame[o:o + side])
+    return crops
 
 
 def _clip_container_score(infer, text, frame) -> float:
-    """Best container probability over the full frame and four 3/4 crops (0..1)."""
+    """Best container probability over all crops of the frame (0..1)."""
     h, w = frame.shape[:2]
     if h == 0 or w == 0:
         return 0.0
-    ch, cw = max(1, h * 3 // 4), max(1, w * 3 // 4)
-    crops = [frame] + [frame[y:y + ch, x:x + cw] for y in (0, h - ch) for x in (0, w - cw)]
-    emb = infer(np.stack([_clip_prep(c) for c in crops]))
+    emb = infer(np.stack([_clip_prep(c) for c in _clip_crops(frame)]))
     logits = 100 * emb @ text.T
     p = np.exp(logits - logits.max(axis=1, keepdims=True))
     p /= p.sum(axis=1, keepdims=True)
@@ -579,6 +606,19 @@ class _ClipSignals(QObject):
     saved = Signal(str, str)      # cam_id, saved_path
 
 
+@dataclass
+class _CamCheck:
+    """Detector state for one camera; replaced whenever its stream or settings change."""
+    worker: StreamWorker
+    cam: Camera
+    seq: int = -1
+    next_check: float = 0.0       # monotonic; 0 = new or just edited, goes first
+    last_infer: float = 0.0
+    thumb: np.ndarray | None = None
+    score: float = 0.0
+    streak: int = 0
+
+
 class ClipDetector:
     """Runs container_clip.onnx in a background thread across active StreamWorkers."""
 
@@ -586,6 +626,8 @@ class ClipDetector:
         self.signals = _ClipSignals()
         self._lock = threading.Lock()
         self._workers: dict[str, StreamWorker] = {}
+        self._checks: dict[str, _CamCheck] = {}
+        self._last_save: dict[str, float] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -617,7 +659,11 @@ class ClipDetector:
         try:
             text = np.load(CLIP_TEXT_PATH)
             if ort is not None:
-                sess = ort.InferenceSession(str(CLIP_MODEL_PATH), providers=["CPUExecutionProvider"])
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = CLIP_THREADS
+                # by default idle model threads busy-wait and starve the video decoders
+                opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                sess = ort.InferenceSession(str(CLIP_MODEL_PATH), opts, providers=["CPUExecutionProvider"])
                 infer = lambda batch: sess.run(None, {"image": batch})[0]
             else:
                 dnn = cv2.dnn.readNetFromONNX(str(CLIP_MODEL_PATH))
@@ -629,45 +675,65 @@ class ClipDetector:
             print(f"CLIP detector disabled ({exc})", file=sys.stderr)
             return
 
-        last_seq: dict[str, int] = {}
-        streaks: dict[str, int] = {}
-        last_save: dict[str, float] = {}
-
         while not self._stop.is_set():
+            chk = self._next_check()
+            if chk is None:
+                self._stop.wait(0.05)
+                continue
+            try:
+                self._check(chk, infer, text)
+                chk.next_check = time.monotonic() + CLIP_INTERVAL
+            except Exception as exc:        # one bad frame or a full disk must not end detection
+                print(f"Detection failed for {chk.cam.name} ({exc}); retrying in 5 s", file=sys.stderr)
+                chk.next_check = time.monotonic() + 5.0
+
+    def _next_check(self) -> _CamCheck | None:
+        """The camera that has waited longest and has a new frame; edited cameras go first."""
+        with self._lock:
+            workers = dict(self._workers)
+        for cid in list(self._checks):
+            if cid not in workers:
+                del self._checks[cid]
+        now, due = time.monotonic(), None
+        for cid, worker in workers.items():
+            cam, chk = worker.cam, self._checks.get(cid)
+            if chk is None or chk.worker is not worker or chk.cam is not cam:
+                chk = self._checks[cid] = _CamCheck(worker, cam)
+            frame, seq = worker.latest_frame()
+            if frame is None or seq == chk.seq or chk.next_check > now:
+                continue
+            if due is None or chk.next_check < due.next_check:
+                due = chk
+        return due
+
+    def _check(self, chk: _CamCheck, infer, text):
+        worker, cam = chk.worker, chk.cam
+        frame, chk.seq = worker.latest_frame()
+        view = apply_detection_masks(frame, cam.ignore_areas, cam.detect_areas)
+        thumb = None if view is None else _scene_thumb(view)
+        now = time.monotonic()
+        if (chk.thumb is None or thumb is None
+                or 0 < chk.streak < CLIP_CONFIRM            # a first hit needs a real second check
+                or now - chk.last_infer >= CLIP_RECHECK
+                or _scene_changed(chk.thumb, thumb)):
+            score = 0.0 if view is None else _clip_container_score(infer, text, view)
             with self._lock:
-                items = list(self._workers.items())
+                current = self._workers.get(cam.id) is worker and worker.cam is cam
+            if not current:                 # masks or stream changed meanwhile: result is outdated
+                return
+            chk.score, chk.thumb, chk.last_infer = score, thumb, now
+            chk.streak = chk.streak + 1 if score >= cam.detection_threshold else 0
+            self._emit("scored", cam.id, score)
 
-            active_ids = {cid for cid, _ in items}
-            for cid in list(last_seq):
-                if cid not in active_ids:
-                    last_seq.pop(cid, None)
-                    streaks.pop(cid, None)
-
-            for cid, worker in items:
-                if self._stop.is_set():
-                    break
-                frame, seq = worker.latest_frame()
-                if frame is None or seq == last_seq.get(cid):
-                    continue
-                last_seq[cid] = seq
-                eval_frame = apply_detection_masks(
-                    frame, worker.cam.ignore_areas, worker.cam.detect_areas
-                )
-                sc = 0.0 if eval_frame is None else _clip_container_score(infer, text, eval_frame)
-                self._emit("scored", cid, sc)
-                thresh = worker.cam.detection_threshold
-                streak = streaks.get(cid, 0) + 1 if sc >= thresh else 0
-                streaks[cid] = streak
-                now = time.monotonic()
-                if streak >= CLIP_CONFIRM and now - last_save.get(cid, 0.0) > CLIP_COOLDOWN:
-                    DETECTIONS_DIR.mkdir(parents=True, exist_ok=True)
-                    safe = "".join(ch if ch.isalnum() or ch in "-_ " else "_" for ch in worker.cam.name).strip() or "camera"
-                    path = DETECTIONS_DIR / (f"{safe}_container_{datetime.now():%Y%m%d_%H%M%S_%f}"[:-3] + ".jpg")
-                    cv2.imwrite(str(path), frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
-                    last_save[cid] = now
-                    self._emit("saved", cid, str(path))
-
-            self._stop.wait(CLIP_INTERVAL)
+        now = time.monotonic()
+        if chk.streak >= CLIP_CONFIRM and now - self._last_save.get(cam.id, -CLIP_COOLDOWN) >= CLIP_COOLDOWN:
+            DETECTIONS_DIR.mkdir(parents=True, exist_ok=True)
+            safe = "".join(ch if ch.isalnum() or ch in "-_ " else "_" for ch in cam.name).strip() or "camera"
+            path = DETECTIONS_DIR / (f"{safe}_container_{datetime.now():%Y%m%d_%H%M%S_%f}"[:-3] + ".jpg")
+            if not cv2.imwrite(str(path), frame, [cv2.IMWRITE_JPEG_QUALITY, 92]):
+                raise OSError(f"could not write {path}")
+            self._last_save[cam.id] = now
+            self._emit("saved", cam.id, str(path))
 
 
 # --------------------------------------------------------------------------- tile widget
@@ -726,6 +792,8 @@ class VideoTile(QWidget):
 
     # slots
     def on_frame(self, img: QImage):
+        if self.worker:
+            self.worker.ui_busy = False
         self._image = img
         self.update()
 
@@ -2123,7 +2191,15 @@ class MainWindow(QMainWindow):
             self.cameras[idx] = new
             self._save()
             self._populate_list()
-            self._restart_stream(cid)
+            w, tile = self.workers.get(cid), self.tiles.get(cid)
+            if w and tile and (new.source(), new.transport) == (cam.source(), cam.transport):
+                # masks, threshold, name, rotation: apply live, no reconnect
+                w.cam = new
+                tile._container_score = None        # old score belongs to the old masks
+                self.refresh_grid()
+                tile.update()
+            else:
+                self._restart_stream(cid)
 
     def remove_camera(self, cid):
         cam = self._cam(cid)
