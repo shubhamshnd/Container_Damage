@@ -157,6 +157,7 @@ class Settings:
     show_overlay: bool = True
     snapshot_dir: str = DEFAULT_SNAPSHOT_DIR
     show_sidebar: bool = True
+    min_detect_fps: int = 5       # detect only above this rate; idle motion cameras send broken frames
     default_cam_added: bool = False
 
 
@@ -375,6 +376,7 @@ class StreamWorker:
         self.signals = StreamSignals()
         self.last_frame = None          # full-resolution BGR frame (for snapshots)
         self._frame_seq = 0
+        self.fps = 0.0                  # frames received per second, over the last second or more
         self._target = (640, 360)
         self.ui_busy = False            # a frame is queued for the GUI and not shown yet
         self._running = False
@@ -472,7 +474,8 @@ class StreamWorker:
                 frames += 1
                 now = time.monotonic()
                 if now - t0 >= 1.0:
-                    self._emit("fps", frames / (now - t0))
+                    self.fps = frames / (now - t0)
+                    self._emit("fps", self.fps)
                     frames, t0 = 0, now
 
                 if now - last_emit >= 1.0 / self.max_fps:
@@ -494,6 +497,7 @@ class StreamWorker:
                         time.sleep(delay)
 
             cap.release()
+            self.fps = 0.0
             if self._running:
                 self._emit("fps", 0.0)
                 self._emit("state", "error", "Stream lost\nreconnecting…")
@@ -669,6 +673,7 @@ class ClipDetector:
         self._workers: dict[str, StreamWorker] = {}
         self._checks: dict[str, _CamCheck] = {}
         self._last_save: dict[str, float] = {}
+        self.min_fps = 0                # cameras at or below this rate are not checked
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -740,6 +745,9 @@ class ClipDetector:
             cam, chk = worker.cam, self._checks.get(cid)
             if chk is None or chk.worker is not worker or chk.cam is not cam:
                 chk = self._checks[cid] = _CamCheck(worker, cam)
+            if worker.fps <= self.min_fps:
+                chk.streak = 0              # hits from before the pause must not count afterwards
+                continue
             frame, seq = worker.latest_frame()
             if frame is None or seq == chk.seq or chk.next_check > now:
                 continue
@@ -815,6 +823,7 @@ class VideoTile(QWidget):
         self._image: QImage | None = None
         self._state, self._message, self._fps = "stopped", "Idle", 0.0
         self._container_score: float | None = None
+        self.min_fps = 0                # detection is paused at or below this rate
         self._lane_mode = False         # score comes from the empty-lane comparison
         self.keep_aspect = True
         self.show_overlay = True
@@ -850,7 +859,7 @@ class VideoTile(QWidget):
         self.update()
 
     def _hit(self) -> bool:
-        return self._container_score is not None and self._container_score >= (
+        return self._fps > self.min_fps and self._container_score is not None and self._container_score >= (
             self.cam.lane_threshold if self._lane_mode else self.cam.detection_threshold)
 
     # slots
@@ -868,6 +877,7 @@ class VideoTile(QWidget):
 
     def on_fps(self, fps: float):
         self._fps = fps
+        self.update()
 
     # Qt events
     def resizeEvent(self, e):
@@ -935,10 +945,11 @@ class VideoTile(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.drawEllipse(QPoint(r.width() - 12, bar_h // 2), 5, 5)
 
-            if self._state == "live" and self._container_score is not None:
+            paused = self._fps <= self.min_fps
+            if self._state == "live" and (paused or self._container_score is not None):
                 hit = self._hit()
                 label = ("OCCUPIED" if hit else "lane empty") if self._lane_mode else ("CONTAINER" if hit else "container")
-                label += f" {self._container_score:.2f}"
+                label = "paused: low fps" if paused else f"{label} {self._container_score:.2f}"
                 f = QFont(self.font())
                 f.setPointSize(9)
                 f.setBold(hit)
@@ -1581,6 +1592,10 @@ class SettingsDialog(QDialog):
         self.max_fps.setRange(1, 60)
         self.max_fps.setValue(settings.max_fps)
         self.max_fps.setSuffix(" fps")
+        self.min_detect_fps = QSpinBox()
+        self.min_detect_fps.setRange(0, 30)
+        self.min_detect_fps.setValue(settings.min_detect_fps)
+        self.min_detect_fps.setSuffix(" fps")
         self.keep_aspect = QCheckBox("Keep aspect ratio")
         self.keep_aspect.setChecked(settings.keep_aspect)
         self.overlay = QCheckBox("Show name / status overlay")
@@ -1594,6 +1609,7 @@ class SettingsDialog(QDialog):
 
         form = QFormLayout()
         form.addRow("Display rate cap", self.max_fps)
+        form.addRow("Detect only above", self.min_detect_fps)
         form.addRow("", self.keep_aspect)
         form.addRow("", self.overlay)
         form.addRow("Snapshot folder", row)
@@ -1611,6 +1627,7 @@ class SettingsDialog(QDialog):
 
     def apply_to(self, s: Settings):
         s.max_fps = self.max_fps.value()
+        s.min_detect_fps = self.min_detect_fps.value()
         s.keep_aspect = self.keep_aspect.isChecked()
         s.show_overlay = self.overlay.isChecked()
         s.snapshot_dir = self.snap_dir.text().strip() or DEFAULT_SNAPSHOT_DIR
@@ -1971,6 +1988,7 @@ class MainWindow(QMainWindow):
         self.selected_id: str | None = None
         self._fillers: list[QWidget] = []
         self._clip = ClipDetector()
+        self._clip.min_fps = self.settings.min_detect_fps
         self._clip.signals.scored.connect(self._on_clip_score)
         self._clip.signals.saved.connect(self._on_clip_saved)
         self._clip.start()
@@ -2167,6 +2185,7 @@ class MainWindow(QMainWindow):
                 tile.cam = cam
                 tile.keep_aspect = self.settings.keep_aspect
                 tile.show_overlay = self.settings.show_overlay
+                tile.min_fps = self.settings.min_detect_fps
                 tile.is_selected = cam.id == self.selected_id
                 self.grid.addWidget(tile, i // cols, i % cols)
                 tile.show()
@@ -2437,7 +2456,9 @@ class MainWindow(QMainWindow):
             if self.settings.max_fps != old_fps:
                 for w in self.workers.values():
                     w.max_fps = self.settings.max_fps
+            self._clip.min_fps = self.settings.min_detect_fps
             for t in self.tiles.values():
+                t.min_fps = self.settings.min_detect_fps
                 t.keep_aspect = self.settings.keep_aspect
                 t.show_overlay = self.settings.show_overlay
                 t.update()

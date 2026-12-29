@@ -18,6 +18,7 @@ TEXT = np.eye(16, dtype=np.float32)
 def setup(emb):
     cam = r.Camera("t", "x")
     w = r.StreamWorker(cam, 15)
+    w.fps = 25.0
     det = r.ClipDetector()
     det.set_workers({cam.id: w})
     calls, scores = [], []
@@ -108,4 +109,16 @@ assert max(scores[:2]) < .3 and scores[2] > .6 and not calls, scores
 for _ in range(r.MAX_EMPTY_LANES + 2):
     r.save_empty_lane(cam.id, lane)
 assert len(r.empty_lane_files(cam.id)) == r.MAX_EMPTY_LANES
+
+# at or below the minimum rate nothing is checked, and an earlier hit is forgotten
+cam, w, det, calls, scores, infer = setup(HIT)
+det.min_fps = 5
+chk = feed(w, det, infer, 50)
+assert chk.streak == 1
+w._frame_seq += 1
+chk.next_check = 0
+w.fps = 5.0
+assert det._next_check() is None and chk.streak == 0
+w.fps = 5.1
+assert det._next_check() is chk
 print("ok")
