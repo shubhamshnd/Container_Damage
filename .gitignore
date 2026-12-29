@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+ignore_areas.json
+detections/
+container_images/
