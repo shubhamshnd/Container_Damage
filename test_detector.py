@@ -4,10 +4,12 @@ import tempfile
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import cv2
 import numpy as np
 
 import rtsp_grid_viewer as r
 
+r.EMPTY_LANE_DIR = Path(tempfile.mkdtemp())      # never touch the real pictures
 HIT = np.eye(16, dtype=np.float32)[:1]          # embedding equal to the first container prompt
 MISS = np.eye(16, dtype=np.float32)[5:6]
 TEXT = np.eye(16, dtype=np.float32)
@@ -19,7 +21,7 @@ def setup(emb):
     det = r.ClipDetector()
     det.set_workers({cam.id: w})
     calls, scores = [], []
-    det.signals.scored.connect(lambda _, s: scores.append(s))
+    det.signals.scored.connect(lambda _, s, lane: scores.append(s))
 
     def infer(batch):
         calls.append(len(batch))
@@ -87,4 +89,23 @@ keep = np.zeros((90, 160), np.uint8)
 r.cv2.fillPoly(keep, [r._poly_points([{"x": .1, "y": .1}, {"x": .9, "y": .1}, {"x": .5, "y": .8}], 160, 90)], 1)
 ys, xs = np.where(keep)
 assert np.array_equal(out, (f * keep[..., None])[ys.min():ys.max() + 1, xs.min():xs.max() + 1])
+
+# empty-lane pictures: other light stays empty, a covered lane is occupied, the model is not used
+rng = np.random.default_rng(1)
+lane = cv2.GaussianBlur(rng.integers(0, 255, (360, 640, 3), np.uint8), (0, 0), 3)
+lane = cv2.normalize(lane, None, 40, 200, cv2.NORM_MINMAX)
+truck = lane.copy()
+truck[80:300, 200:440] = cv2.resize(rng.integers(40, 200, (22, 6, 3), np.uint8), (240, 220))
+cam, w, det, calls, scores, infer = setup(HIT)
+r.save_empty_lane(cam.id, lane)
+for img in (lane, cv2.convertScaleAbs(lane, alpha=.6, beta=5), truck):
+    w.last_frame = img
+    w._frame_seq += 1
+    det._check(det._next_check(), infer, TEXT)
+assert max(scores[:2]) < .3 and scores[2] > .6 and not calls, scores
+
+# only the newest MAX_EMPTY_LANES pictures are kept
+for _ in range(r.MAX_EMPTY_LANES + 2):
+    r.save_empty_lane(cam.id, lane)
+assert len(r.empty_lane_files(cam.id)) == r.MAX_EMPTY_LANES
 print("ok")

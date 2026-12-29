@@ -38,7 +38,7 @@ import time
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -71,6 +71,9 @@ CLIP_MODEL_PATH = HERE / "container_clip.onnx"
 CLIP_TEXT_PATH = HERE / "container_text.npy"
 DETECTIONS_DIR = HERE / "detections"
 IGNORE_AREAS_PATH = CONFIG_PATH.with_name(".rtsp_grid_viewer_ignore_areas.json")
+EMPTY_LANE_DIR = CONFIG_PATH.with_name(".rtsp_grid_viewer_empty_lanes")   # <camera id>_<time>.png
+LANE_THRESH = 0.5            # empty lanes tested at 0.0-0.3, arrivals at 0.8 and up
+MAX_EMPTY_LANES = 6          # pictures kept per camera (day, night, rain...)
 CLIP_N_POS = 3
 CLIP_THRESH = 0.3
 CLIP_CONFIRM = 2
@@ -133,6 +136,7 @@ class Camera:
     ignore_areas: list[list[dict[str, float]]] = field(default_factory=list)
     detect_areas: list[list[dict[str, float]]] = field(default_factory=list)
     detection_threshold: float = CLIP_THRESH
+    lane_threshold: float = LANE_THRESH      # used once the camera has empty-lane pictures
 
     def source(self):
         """Value to hand to cv2.VideoCapture."""
@@ -510,27 +514,23 @@ def _clip_prep(img):
     return ((img - CLIP_MEAN) / CLIP_STD).transpose(2, 0, 1)
 
 
+def active_mask(shape, ignore_areas, detect_areas) -> np.ndarray:
+    """255 where detection should look: inside detect areas (or everywhere), minus ignore areas."""
+    h, w = shape[:2]
+    keep = np.full((h, w), 0 if detect_areas else 255, dtype=np.uint8)
+    for shapes, value in ((detect_areas, 255), (ignore_areas, 0)):
+        for poly in shapes:
+            if len(poly) >= 3:
+                cv2.fillPoly(keep, [_poly_points(poly, w, h)], value)
+    return keep
+
+
 def _poly_points(shape, w: int, h: int) -> np.ndarray:
     return np.array(
         [[min(w - 1, max(0, int(round(pt["x"] * w)))),
           min(h - 1, max(0, int(round(pt["y"] * h))))] for pt in shape],
         dtype=np.int32,
     )
-
-
-def apply_ignore_mask(frame, ignore_areas: list[list[dict[str, float]]]):
-    """Mask out polygon ignore areas on a copy of `frame`."""
-    if not ignore_areas:
-        return frame
-    h, w = frame.shape[:2]
-    if h == 0 or w == 0:
-        return frame
-    masked = frame.copy()
-    for shape in ignore_areas:
-        if len(shape) < 3:
-            continue
-        cv2.fillPoly(masked, [_poly_points(shape, w, h)], (0, 0, 0))
-    return masked
 
 
 def apply_detection_masks(
@@ -550,17 +550,7 @@ def apply_detection_masks(
     h, w = frame.shape[:2]
     if h == 0 or w == 0:
         return None
-    if not detect_areas:
-        return apply_ignore_mask(frame, ignore_areas)
-
-    keep = np.zeros((h, w), dtype=np.uint8)
-    for shape in detect_areas:
-        if len(shape) >= 3:
-            cv2.fillPoly(keep, [_poly_points(shape, w, h)], 255)
-    for shape in ignore_areas:
-        if len(shape) >= 3:
-            cv2.fillPoly(keep, [_poly_points(shape, w, h)], 0)
-
+    keep = active_mask((h, w), ignore_areas, detect_areas)
     x, y, bw, bh = cv2.boundingRect(keep)
     if bw == 0 or bh == 0:
         return None
@@ -574,6 +564,56 @@ def _scene_thumb(frame) -> np.ndarray:
 
 def _scene_changed(a, b) -> bool:
     return float((cv2.absdiff(a, b) > CLIP_CHANGE_LEVEL).mean()) > CLIP_CHANGE_RATIO
+
+
+def _lane_gray(frame) -> np.ndarray:
+    h, w = frame.shape[:2]
+    small = cv2.resize(frame, (320, max(1, round(h * 320 / w))), interpolation=cv2.INTER_AREA)
+    return small if small.ndim == 2 else cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+
+def _lane_change(gray, empty, active) -> float:
+    """
+    How much of the lane no longer shows the surface pattern of the `empty` picture (0..1).
+    Compares local texture, not brightness or colour, so lighting changes and colour glitches
+    barely count. `active` is a mask of the pixels that matter; the most changed patch of about
+    a fifth of the picture width decides.
+    """
+    def blur(v):
+        return cv2.GaussianBlur(v, (0, 0), 6)
+
+    def texture(img):
+        v = img.astype(np.float32)
+        v -= blur(v)
+        return v, blur(v * v)
+
+    a, var_a = texture(gray)
+    b, var_b = texture(cv2.resize(empty, gray.shape[::-1]))
+    mask = (active > 0).astype(np.float32)
+    weight = cv2.blur(mask, (64, 64), borderType=cv2.BORDER_CONSTANT)
+    patches = weight >= 0.5 * weight.max()
+    best = 1.0
+    for dy in (-2, 0, 2):               # tolerate a slightly shaking camera
+        for dx in (-2, 0, 2):
+            sb, svar = np.roll(b, (dy, dx), (0, 1)), np.roll(var_b, (dy, dx), (0, 1))
+            # 9 = texture weaker than ~3 grey levels is noise; flat against flat counts as unchanged
+            same = np.clip((blur(a * sb) + 9) / (np.sqrt(var_a * svar) + 9), 0, 1)
+            changed = cv2.blur((1 - same) * mask, (64, 64), borderType=cv2.BORDER_CONSTANT)
+            best = min(best, float((changed[patches] / weight[patches]).max()))
+    return best
+
+
+def empty_lane_files(cam_id: str) -> list[Path]:
+    return sorted(EMPTY_LANE_DIR.glob(f"{cam_id}_*.png"))
+
+
+def save_empty_lane(cam_id: str, frame):
+    EMPTY_LANE_DIR.mkdir(parents=True, exist_ok=True)
+    path = EMPTY_LANE_DIR / f"{cam_id}_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
+    if not cv2.imwrite(str(path), _lane_gray(frame)):
+        raise OSError(f"could not write {path}")
+    for old in empty_lane_files(cam_id)[:-MAX_EMPTY_LANES]:
+        old.unlink()
 
 
 def _clip_crops(frame) -> list:
@@ -602,7 +642,7 @@ def _clip_container_score(infer, text, frame) -> float:
 
 
 class _ClipSignals(QObject):
-    scored = Signal(str, float)   # cam_id, score
+    scored = Signal(str, float, bool)   # cam_id, score, True if compared with empty-lane pictures
     saved = Signal(str, str)      # cam_id, saved_path
 
 
@@ -617,6 +657,7 @@ class _CamCheck:
     thumb: np.ndarray | None = None
     score: float = 0.0
     streak: int = 0
+    empties: list | None = None   # empty-lane pictures, loaded on first use
 
 
 class ClipDetector:
@@ -716,14 +757,30 @@ class ClipDetector:
                 or 0 < chk.streak < CLIP_CONFIRM            # a first hit needs a real second check
                 or now - chk.last_infer >= CLIP_RECHECK
                 or _scene_changed(chk.thumb, thumb)):
-            score = 0.0 if view is None else _clip_container_score(infer, text, view)
+            if chk.empties is None:
+                pics = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in empty_lane_files(cam.id)]
+                chk.empties = [p for p in pics if p is not None]
+            lane = bool(chk.empties)
+            thresh = cam.lane_threshold if lane else cam.detection_threshold
+            if view is None:
+                score = 0.0
+            elif lane:
+                gray = _lane_gray(frame)
+                active = active_mask(gray.shape, cam.ignore_areas, cam.detect_areas)
+                score = 1.0
+                for empty in chk.empties:
+                    score = min(score, _lane_change(gray, empty, active))
+                    if score < thresh / 2:      # clearly empty, no need to try the rest
+                        break
+            else:
+                score = _clip_container_score(infer, text, view)
             with self._lock:
                 current = self._workers.get(cam.id) is worker and worker.cam is cam
             if not current:                 # masks or stream changed meanwhile: result is outdated
                 return
             chk.score, chk.thumb, chk.last_infer = score, thumb, now
-            chk.streak = chk.streak + 1 if score >= cam.detection_threshold else 0
-            self._emit("scored", cam.id, score)
+            chk.streak = chk.streak + 1 if score >= thresh else 0
+            self._emit("scored", cam.id, score, lane)
 
         now = time.monotonic()
         if chk.streak >= CLIP_CONFIRM and now - self._last_save.get(cam.id, -CLIP_COOLDOWN) >= CLIP_COOLDOWN:
@@ -758,6 +815,7 @@ class VideoTile(QWidget):
         self._image: QImage | None = None
         self._state, self._message, self._fps = "stopped", "Idle", 0.0
         self._container_score: float | None = None
+        self._lane_mode = False         # score comes from the empty-lane comparison
         self.keep_aspect = True
         self.show_overlay = True
         self.is_selected = False
@@ -786,9 +844,14 @@ class VideoTile(QWidget):
         self._state, self._message, self._fps = "stopped", "Idle", 0.0
         self._container_score = None
 
-    def set_container_score(self, score: float):
+    def set_container_score(self, score: float, lane: bool):
         self._container_score = score
+        self._lane_mode = lane
         self.update()
+
+    def _hit(self) -> bool:
+        return self._container_score is not None and self._container_score >= (
+            self.cam.lane_threshold if self._lane_mode else self.cam.detection_threshold)
 
     # slots
     def on_frame(self, img: QImage):
@@ -873,8 +936,9 @@ class VideoTile(QWidget):
             p.drawEllipse(QPoint(r.width() - 12, bar_h // 2), 5, 5)
 
             if self._state == "live" and self._container_score is not None:
-                hit = self._container_score >= self.cam.detection_threshold
-                label = f"CONTAINER {self._container_score:.2f}" if hit else f"container {self._container_score:.2f}"
+                hit = self._hit()
+                label = ("OCCUPIED" if hit else "lane empty") if self._lane_mode else ("CONTAINER" if hit else "container")
+                label += f" {self._container_score:.2f}"
                 f = QFont(self.font())
                 f.setPointSize(9)
                 f.setBold(hit)
@@ -889,7 +953,7 @@ class VideoTile(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(70, 150, 255), 2))
             p.drawRect(r.adjusted(1, 1, -1, -1))
-        elif self._state == "live" and self._container_score is not None and self._container_score >= self.cam.detection_threshold:
+        elif self._state == "live" and self._hit():
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(60, 200, 90), 2))
             p.drawRect(r.adjusted(1, 1, -1, -1))
@@ -1346,7 +1410,14 @@ class CameraDialog(QDialog):
 
         detect_form = QFormLayout()
         detect_form.addRow("Container detection threshold", thresh_row)
+        self.lane_thresh = QDoubleSpinBox()
+        self.lane_thresh.setRange(0.05, 1.00)
+        self.lane_thresh.setSingleStep(0.05)
+        self.lane_thresh.setValue(cam.lane_threshold if cam else LANE_THRESH)
+        detect_form.addRow("Lane occupied threshold", self.lane_thresh)
         detect_hint = QLabel(
+            "With empty-lane pictures (right-click the camera, “Set as empty lane”) only the lane occupied "
+            f"threshold is used (default {LANE_THRESH:.2f}, lower = more sensitive). Without them:\n"
             "Images are captured only when this camera's container detection score reaches or exceeds "
             f"this value (e.g. 0.80 = 80%; default {CLIP_THRESH:.2f})."
         )
@@ -1401,6 +1472,7 @@ class CameraDialog(QDialog):
             ignore_areas=self.ignore_canvas.ignore_shapes(),
             detect_areas=self.ignore_canvas.detect_shapes(),
             detection_threshold=round(self.detect_thresh.value(), 2),
+            lane_threshold=round(self.lane_thresh.value(), 2),
         )
         if self._cam_id:
             cam.id = self._cam_id
@@ -2191,15 +2263,48 @@ class MainWindow(QMainWindow):
             self.cameras[idx] = new
             self._save()
             self._populate_list()
-            w, tile = self.workers.get(cid), self.tiles.get(cid)
-            if w and tile and (new.source(), new.transport) == (cam.source(), cam.transport):
-                # masks, threshold, name, rotation: apply live, no reconnect
-                w.cam = new
-                tile._container_score = None        # old score belongs to the old masks
-                self.refresh_grid()
-                tile.update()
-            else:
+            if new.source() != cam.source() or new.transport != cam.transport or not self._apply_live(new):
                 self._restart_stream(cid)
+
+    def _apply_live(self, cam: Camera) -> bool:
+        """Hand new settings to a running stream without reconnecting; the detector starts over."""
+        w, tile = self.workers.get(cam.id), self.tiles.get(cam.id)
+        if not w or not tile:
+            return False
+        w.cam = cam
+        tile._container_score = None        # the old score belongs to the old settings
+        self.refresh_grid()
+        tile.update()
+        return True
+
+    def _empty_lanes_changed(self, cid):
+        cam = self._cam(cid)
+        new = replace(cam)                  # a new object makes the detector reload the pictures
+        self.cameras[self.cameras.index(cam)] = new
+        self._apply_live(new)
+
+    def _set_empty_lane(self, cid):
+        w = self.workers.get(cid)
+        frame = w.snapshot() if w else None
+        if frame is None:
+            self.statusBar().showMessage("No frame available yet for that camera.", 4000)
+            return
+        try:
+            save_empty_lane(cid, frame)
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"Could not save the empty-lane picture: {exc}")
+            return
+        self._empty_lanes_changed(cid)
+        self.statusBar().showMessage(
+            f"Saved as empty lane ({len(empty_lane_files(cid))} of {MAX_EMPTY_LANES} pictures).", 6000)
+
+    def _clear_empty_lanes(self, cid):
+        if QMessageBox.question(self, APP_NAME, "Delete this camera's empty-lane pictures?"
+                                ) != QMessageBox.StandardButton.Yes:
+            return
+        for path in empty_lane_files(cid):
+            path.unlink(missing_ok=True)
+        self._empty_lanes_changed(cid)
 
     def remove_camera(self, cid):
         cam = self._cam(cid)
@@ -2244,6 +2349,11 @@ class MainWindow(QMainWindow):
         m.addAction("Single view" if not self.solo_id else "Back to grid", lambda: self._toggle_solo(cid))
         m.addAction("Snapshot", lambda: self._snapshot(cid, notify=True))
         m.addAction("Reconnect", lambda: self._restart_stream(cid))
+        m.addSeparator()
+        n = len(empty_lane_files(cid))
+        m.addAction(f"Set as empty lane ({n} saved)", lambda: self._set_empty_lane(cid))
+        if n:
+            m.addAction("Clear empty-lane pictures…", lambda: self._clear_empty_lanes(cid))
         m.addSeparator()
         m.addAction("Edit…", lambda: self.edit_camera(cid))
         m.addAction("Hide from grid", lambda: self._hide(cid))
@@ -2332,15 +2442,15 @@ class MainWindow(QMainWindow):
                 t.show_overlay = self.settings.show_overlay
                 t.update()
 
-    def _on_clip_score(self, cid: str, score: float):
+    def _on_clip_score(self, cid: str, score: float, lane: bool):
         tile = self.tiles.get(cid)
         if tile:
-            tile.set_container_score(score)
+            tile.set_container_score(score, lane)
 
     def _on_clip_saved(self, cid: str, path: str):
         cam = self._cam(cid)
         name = cam.name if cam else cid
-        self.statusBar().showMessage(f"Container detected ({name}) -> {path}", 6000)
+        self.statusBar().showMessage(f"Detected ({name}) -> {path}", 6000)
 
     def _update_status(self):
         live = sum(1 for t in self.tiles.values() if t._state == "live")
